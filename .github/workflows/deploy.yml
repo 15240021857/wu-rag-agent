@@ -51,6 +51,30 @@ jobs:
           username: ${{ secrets.ACR_USERNAME }}
           password: ${{ secrets.ACR_PASSWORD }}
 
+      # ECS 在国内连不上 Docker Hub。这里在 GitHub 的机器上拉取，再推进个人仓库。
+      - name: 转存 Milvus 和 Postgres 镜像
+        env:
+          WU_RAG_REGISTRY: ${{ vars.WU_RAG_REGISTRY }}
+        run: |
+          set -eu
+          pull_push() {
+            src="$1"
+            dst="$WU_RAG_REGISTRY/$2"
+            n=0
+            until docker pull "$src"; do
+              n=$((n + 1))
+              if [ "$n" -ge 3 ]; then
+                exit 1
+              fi
+              sleep 15
+            done
+            docker tag "$src" "$dst"
+            docker push "$dst"
+          }
+          pull_push milvusdb/milvus:v3.0.3 milvus:v3.0.3
+          pull_push milvusdb/minio:RELEASE.2024-12-18T13-15-44Z milvus-minio:2024-12-18
+          pull_push pgvector/pgvector:pg16 pgvector:pg16
+
       - name: 构建并推送前端
         uses: docker/build-push-action@v6
         with:

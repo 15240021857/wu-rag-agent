@@ -39,9 +39,18 @@ retry() {
   done
 }
 
+# 从个人仓库取出镜像，改回 compose 里原来的名字。ECS 不再访问 Docker Hub。
+mirror_as() {
+  retry $DOCKER pull "$WU_RAG_REGISTRY/$1"
+  $DOCKER tag "$WU_RAG_REGISTRY/$1" "$2"
+}
+mirror_as "milvus:v3.0.3" "milvusdb/milvus:v3.0.3"
+mirror_as "milvus-minio:2024-12-18" "milvusdb/minio:RELEASE.2024-12-18T13-15-44Z"
+mirror_as "pgvector:pg16" "pgvector/pgvector:pg16"
+
 # 单独的项目名，避免和主栈 wu-rag 互相删容器。网络名仍是 milvus。
 retry $DOCKER compose -p wu-rag-milvus -f docker-compose.milvus.yml up -d etcd minio standalone
-retry $DOCKER compose -f docker-compose.yaml -f docker-compose.deploy.yaml pull
+retry $DOCKER compose -f docker-compose.yaml -f docker-compose.deploy.yaml pull web server agent-server
 retry $DOCKER compose -f docker-compose.yaml -f docker-compose.deploy.yaml up -d
 $DOCKER image prune -f
 
