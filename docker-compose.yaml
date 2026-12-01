@@ -36,6 +36,9 @@ services:
       retries: 10
 
   agent-server:
+    # 本机 up --build 会打成 wu-rag/wu-rag-agent:local。
+    # 服务器上的 .env 把 WU_RAG_REGISTRY、IMAGE_TAG 指到杭州镜像仓库里的某一次提交。
+    image: ${WU_RAG_REGISTRY:-wu-rag}/wu-rag-agent:${IMAGE_TAG:-local}
     build:
       context: ./agent-server
       args:
@@ -48,6 +51,11 @@ services:
       RAG_RELOAD: "false"
       DASHSCOPE_API_KEY: ${DASHSCOPE_API_KEY:-}
       DASHSCOPE_BASE_URL: ${DASHSCOPE_BASE_URL:-https://dashscope.aliyuncs.com/compatible-mode/v1}
+      MINERU_API_KEY: ${MINERU_API_KEY:-}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      DEEPSEEK_BASE_URL: ${DEEPSEEK_BASE_URL:-}
+      # 容器里的 127.0.0.1 是它自己。ECS 部署文件会把同一网络里的 Milvus 地址写进 .env。
+      MILVUS_URI: ${MILVUS_URI:-http://127.0.0.1:19530}
     ports:
       - "${RAG_PORT:-8001}:8001"
     healthcheck:
@@ -68,6 +76,7 @@ services:
 
 
   server:
+    image: ${WU_RAG_REGISTRY:-wu-rag}/wu-rag-server:${IMAGE_TAG:-local}
     build:
       context: ./server
     restart: unless-stopped
@@ -77,6 +86,15 @@ services:
       JWT_SECRET: ${JWT_SECRET:-replace-with-a-long-random-string}
       JWT_EXPIRES_IN: ${JWT_EXPIRES_IN:-7d}
       RAG_BASE_URL: http://agent-server:8001
+      # 上传和预览要这些值。本机 compose 不填则上传失败，开发时 Nest 仍读 server/.env。
+      OSS_REGION: ${OSS_REGION:-}
+      OSS_BUCKET: ${OSS_BUCKET:-}
+      OSS_ACCESS_KEY_ID: ${OSS_ACCESS_KEY_ID:-}
+      OSS_ACCESS_KEY_SECRET: ${OSS_ACCESS_KEY_SECRET:-}
+      OSS_PUBLIC_ENDPOINT: ${OSS_PUBLIC_ENDPOINT:-}
+      OSS_INTERNAL_ENDPOINT: ${OSS_INTERNAL_ENDPOINT:-}
+      OSS_SIGN_INGEST_SECONDS: ${OSS_SIGN_INGEST_SECONDS:-1800}
+      OSS_SIGN_PREVIEW_SECONDS: ${OSS_SIGN_PREVIEW_SECONDS:-600}
     ports:
       - "${SERVER_PORT:-3000}:3000"
     depends_on:
@@ -86,6 +104,7 @@ services:
         condition: service_healthy
 
   web:
+    image: ${WU_RAG_REGISTRY:-wu-rag}/wu-rag-web:${IMAGE_TAG:-local}
     build:
       context: ./web
       args:

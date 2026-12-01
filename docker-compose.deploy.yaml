@@ -1,0 +1,16 @@
+# 只在 ECS 上和 docker-compose.yaml 一起用：
+#   docker compose -f docker-compose.yaml -f docker-compose.deploy.yaml up -d
+# 本机不要加这份。它要求已经存在名为 milvus 的外部网络，
+# 那个网络由 docker-compose.milvus.yml 创建。
+
+services:
+  # 业务容器和向量库不在同一个 compose 项目里，要同时挂上两边的网络才能解析 standalone。
+  agent-server:
+    networks:
+      - default
+      - milvus
+
+networks:
+  milvus:
+    external: true
+    name: milvus

@@ -1,8 +1,8 @@
 # RAG企业知识库问答系统
 
-## 本机开发（热更新）
+## 一键本机启动（热更新）
 
-一条命令拉起 **postgres + Milvus**，并在本机启动三个热更新进程（不走容器里的 web / Nest / RAG）：
+一条命令本机启动三个热更新进程（不走容器里的 web / Nest / RAG）, 并拉起 **postgres数据库 + Milvus 向量数据库**，并在
 
 ```powershell
 .\dev.ps1
@@ -34,7 +34,7 @@ docker compose -f docker-compose.milvus.yml stop
 - 业务后端：`cd server && pnpm install && pnpm start:dev`（依赖 postgres）
 - RAG：`cd agent-server && uv sync && uv run rag-server`
 
-## 一键启动
+## 一键容器启动（容器服务）
 
 启动 **postgres + agent-server + server + web**：
 
@@ -82,14 +82,14 @@ docker compose -f docker-compose.milvus.yml up -d
 
 
 
-## 核心数据流转 UML时序图
+## 核心数据流转
 文件位置：`C:\Users\wuzhenhua\.cursor\plans`
 
-## 私有 OSS + 短期签名 URL
+### 私有 OSS + 短期签名 URL
 
 企业里给知识库原文用的就是这套，不把桶设成公共读，也不在数据库里存永久链接。
 
-当前链路是：浏览器把文件交给 Nest，整份内容（文本原文或二进制 base64）写进 [`documents.content`](server/prisma/schema.prisma)，入库时 [`ingest.queue.ts`](server/src/modules/rag/document/ingest.queue.ts) 再把字节重组成文件 POST 给 Python。Python 再落临时文件交给 MinerU（[`rag.py`](agent-server/src/rag_server/services/rag.py) 的 `_load_file_to_markdown`）。换成 OSS 后，库里只留对象键，MinerU 和预览都用临时签名地址。
+当前链路是：浏览器把文件交给 Nest，上传 OSS 后，库里只留对象键，MinerU 和预览都用临时签名地址。
 
 ```mermaid
 sequenceDiagram
@@ -109,9 +109,9 @@ sequenceDiagram
   Nest->>Web: 更短的 inline 签名 URL 或 IMM token
 ```
 
-## 知识库向量相似分数解读
+### 知识库向量相似分数解读
 
-### 引用来源带上重排分数并过滤低相关分块
+#### 引用来源带上重排分数并过滤低相关分块
 
 混合检索在 [agent-server/src/rag_server/rag/search.py](agent-server/src/rag_server/rag/search.py) 里先做稠密（COSINE）和稀疏（BM25）召回，再交给 `gte-rerank-v2`。千问这个模型返回的是 `relevance_score`，不是向量距离。
 
