@@ -2,11 +2,14 @@ export interface IncomingCitation {
   documentId: string;
   chunkIndex: number;
   content: string;
+  /** gte-rerank-v2 相关度，越大越相关。旧事件可以没有。 */
+  score?: number;
 }
 
 export type SsePiece =
   | { kind: 'text'; text: string }
   | { kind: 'citations'; citations: IncomingCitation[] }
+  | { kind: 'step'; name: string; status: 'start' | 'end'; query?: string }
   | { kind: 'error'; message: string }
   | { kind: 'done' };
 
@@ -39,12 +42,29 @@ function readBlock(block: string): SsePiece | undefined {
   if (typeof parsed.error === 'string') {
     return { kind: 'error', message: parsed.error };
   }
+  const step = readStep(parsed.step);
+  if (step) return step;
   const citations = readCitations(parsed.citations);
   if (citations) return { kind: 'citations', citations };
   if (typeof parsed.text === 'string') {
     return { kind: 'text', text: parsed.text };
   }
   return undefined;
+}
+
+function readStep(
+  value: unknown,
+): Extract<SsePiece, { kind: 'step' }> | undefined {
+  if (!isRecord(value)) return undefined;
+  if (typeof value.name !== 'string' || !value.name) return undefined;
+  if (value.status !== 'start' && value.status !== 'end') return undefined;
+  const query = typeof value.query === 'string' ? value.query : undefined;
+  return {
+    kind: 'step',
+    name: value.name,
+    status: value.status,
+    ...(query ? { query } : {}),
+  };
 }
 
 function readCitations(value: unknown): IncomingCitation[] | undefined {
@@ -60,13 +80,20 @@ function readCitations(value: unknown): IncomingCitation[] | undefined {
       typeof item.chunkIndex === 'number' && Number.isFinite(item.chunkIndex)
         ? item.chunkIndex
         : index;
+    const score = readScore(item.score);
     citations.push({
       documentId: item.documentId,
       chunkIndex,
       content: item.content,
+      ...(score === undefined ? {} : { score }),
     });
   }
   return citations.length ? citations : undefined;
+}
+
+function readScore(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return undefined;
+  return value;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

@@ -8,6 +8,8 @@ import { renderAnswer } from './renderAnswer'
 const props = defineProps<{
   content: string
   citations?: Citation[]
+  steps?: string[]
+  searching?: boolean
   pending?: boolean
 }>()
 
@@ -29,11 +31,20 @@ function onCite(n: number) {
 function onSource(cite: Citation, index: number) {
   emit('open', cite, index)
 }
+
+function scoreText(score: number | undefined) {
+  if (typeof score !== 'number' || !Number.isFinite(score)) return ''
+  return score.toFixed(2)
+}
 </script>
 
 <template>
   <article class="answer-card">
-    <p v-if="pending && !content" class="pending">正在检索知识库…</p>
+    <ul v-if="steps?.length" class="steps">
+      <li v-for="(query, stepIndex) in steps" :key="`${query}-${stepIndex}`">检索：{{ query }}</li>
+    </ul>
+    <p v-if="pending && !content && !steps?.length" class="pending">正在检索知识库…</p>
+    <p v-else-if="pending && !content && !searching" class="pending">正在组织回答…</p>
     <template v-for="(block, blockIndex) in blocks" :key="blockIndex">
       <p v-if="block.kind === 'p'" class="para">
         <AnswerRuns :runs="block.runs" :citations="citations" @cite="onCite" />
@@ -66,6 +77,7 @@ function onSource(cite: Citation, index: number) {
         <FilePdfOutlined v-if="isPdf(cite.documentName)" class="file-icon pdf" />
         <FileTextOutlined v-else class="file-icon" />
         <span class="source-name">{{ cite.documentName }}</span>
+        <span v-if="scoreText(cite.score)" class="source-score">{{ scoreText(cite.score) }}</span>
       </button>
     </div>
   </article>
@@ -82,6 +94,15 @@ function onSource(cite: Citation, index: number) {
   border: 1px solid #e7ece8;
   border-radius: 14px;
   box-shadow: 0 8px 24px rgba(22, 40, 32, 0.04);
+}
+
+.steps {
+  margin: 0 0 10px;
+  padding: 0;
+  list-style: none;
+  color: #8b93a7;
+  font-size: 13px;
+  line-height: 1.6;
 }
 
 .pending {
@@ -174,5 +195,13 @@ li + li {
   font-size: 14px;
   white-space: nowrap;
   text-overflow: ellipsis;
+}
+
+.source-score {
+  flex: none;
+  margin-left: auto;
+  color: #8b93a7;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
 }
 </style>

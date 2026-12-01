@@ -61,10 +61,12 @@ describe('ChatService', () => {
     access.requireReadable.mockResolvedValue({ id: 'kb1', name: '手册' });
     prisma.conversation.create.mockResolvedValue({ id: 'conv1' });
     fetchMock.mockImplementation(async (_url: string, init: RequestInit) => {
-      const body = init.body as FormData;
-      expect(body.get('query')).toBe('知识库怎么回答');
-      expect(body.get('kb_id')).toBe('kb1');
-      expect(body.get('system_prompt')).toBe('只根据资料回答');
+      const body = JSON.parse(String(init.body));
+      expect(body.kb_id).toBe('kb1');
+      expect(body.system_prompt).toBe('只根据资料回答');
+      expect(body.messages).toEqual([
+        { role: MessageRole.user, content: '知识库怎么回答' },
+      ]);
       return sseResponse([
         'data: {"text":"根据"}\n\n',
         'data: {"text":"资料"}\n\n',
@@ -84,8 +86,11 @@ describe('ChatService', () => {
     );
 
     expect(fetchMock).toHaveBeenCalledWith(
-      'http://rag.test/internal/rag/retrieve',
-      expect.objectContaining({ method: 'POST' }),
+      'http://rag.test/internal/rag/agent',
+      expect.objectContaining({
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+      }),
     );
     expect(res.chunks).toEqual([
       'data: {"text":"根据"}\n\n',
@@ -213,6 +218,110 @@ describe('ChatService', () => {
     );
   });
 
+  it('keeps the rerank score when naming and storing citations', async () => {
+    const { prisma, access, service } = setup();
+    access.requireReadable.mockResolvedValue({ id: 'kb1', name: '手册' });
+    prisma.conversation.create.mockResolvedValue({ id: 'conv1' });
+    prisma.document.findMany.mockResolvedValue([
+      { id: 'doc1', fileName: '条款.pdf' },
+    ]);
+    fetchMock.mockResolvedValue(
+      sseResponse([
+        'data: {"citations":[{"documentId":"doc1","chunkIndex":0,"content":"等待期 180 天","score":0.82}]}\n\n',
+        'data: {"text":"满 180 天生效[1]"}\n\n',
+        'data: [DONE]\n\n',
+      ]),
+    );
+    const res = fakeResponse();
+
+    await service.ask(
+      user,
+      {
+        knowledgeId: 'kb1',
+        systemPrompt: '',
+        messages: [{ role: MessageRole.user, content: '什么时候生效' }],
+      },
+      res,
+    );
+
+    const named = [
+      {
+        documentId: 'doc1',
+        documentName: '条款.pdf',
+        chunkIndex: 0,
+        content: '等待期 180 天',
+        score: 0.82,
+      },
+    ];
+    expect(res.chunks[0]).toBe(`data: ${JSON.stringify({ citations: named })}\n\n`);
+    expect(prisma.conversation.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          messages: {
+            create: [
+              { role: MessageRole.user, content: '什么时候生效', sort: 0 },
+              {
+                role: MessageRole.assistant,
+                content: '满 180 天生效[1]',
+                sort: 1,
+                citations: named,
+              },
+            ],
+          },
+        }),
+      }),
+    );
+  });
+
+  it('returns a stored score and still reads older citations without one', async () => {
+    const { prisma, service } = setup();
+    prisma.conversation.findFirst.mockResolvedValue({
+      id: 'conv1',
+      title: '生效时间',
+      knowledgeId: 'kb1',
+      systemPrompt: '',
+      updatedAt: new Date('2026-01-01T00:00:00.000Z'),
+      knowledge: { name: '手册' },
+      messages: [
+        {
+          role: MessageRole.assistant,
+          content: '有分',
+          citations: [
+            {
+              documentId: 'doc1',
+              documentName: '条款.pdf',
+              chunkIndex: 0,
+              content: '等待期 180 天',
+              score: 0.82,
+            },
+          ],
+        },
+        {
+          role: MessageRole.assistant,
+          content: '旧引用',
+          citations: [
+            {
+              documentId: 'doc2',
+              documentName: '手册.md',
+              chunkIndex: 0,
+              content: '原文',
+            },
+          ],
+        },
+      ],
+    });
+
+    const detail = await service.findOne(user, 'conv1');
+
+    expect(detail.messages[0]?.citations?.[0]?.score).toBe(0.82);
+    expect(detail.messages[1]?.citations?.[0]).toEqual({
+      documentId: 'doc2',
+      documentName: '手册.md',
+      chunkIndex: 0,
+      content: '原文',
+    });
+  });
+
   it('keeps citations already stored on earlier answers', async () => {
     const { prisma, access, service } = setup();
     prisma.conversation.findFirst.mockResolvedValue({ id: 'conv1' });
@@ -270,6 +379,50 @@ describe('ChatService', () => {
               { role: MessageRole.assistant, content: '新回答', sort: 3 },
             ],
           },
+        }),
+      }),
+    );
+  });
+
+  it('sends only the latest six messages and forwards retrieve steps', async () => {
+    const { prisma, access, service } = setup();
+    access.requireReadable.mockResolvedValue({ id: 'kb1', name: '手册' });
+    prisma.conversation.create.mockResolvedValue({ id: 'conv1' });
+    fetchMock.mockImplementation(async (_url: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body));
+      expect(body.messages).toHaveLength(6);
+      expect(body.messages[0].content).toBe('第2答');
+      expect(body.messages.at(-1).content).toBe('第5问');
+      return sseResponse([
+        'data: {"step":{"name":"retrieve","status":"start","query":"年假怎么算"}}\n\n',
+        'data: {"text":"按手册"}\n\n',
+        'data: [DONE]\n\n',
+      ]);
+    });
+    const res = fakeResponse();
+    const messages = [1, 2, 3, 4].flatMap((n) => [
+      { role: MessageRole.user, content: `第${n}问` },
+      { role: MessageRole.assistant, content: `第${n}答` },
+    ]);
+    messages.push({ role: MessageRole.user, content: '第5问' });
+
+    await service.ask(
+      user,
+      { knowledgeId: 'kb1', systemPrompt: '', messages },
+      res,
+    );
+
+    expect(res.chunks[0]).toBe(
+      'data: {"step":{"name":"retrieve","status":"start","query":"年假怎么算"}}\n\n',
+    );
+    expect(prisma.conversation.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          messages: expect.objectContaining({
+            create: expect.arrayContaining([
+              expect.objectContaining({ content: '按手册', role: MessageRole.assistant }),
+            ]),
+          }),
         }),
       }),
     );

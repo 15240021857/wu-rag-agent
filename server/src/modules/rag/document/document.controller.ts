@@ -8,6 +8,7 @@ import {
   Param,
   Post,
   Query,
+  Res,
   UploadedFile,
   UseInterceptors,
 } from '@nestjs/common';
@@ -17,8 +18,10 @@ import {
   ApiConsumes,
   ApiExtraModels,
   ApiOperation,
+  ApiProduces,
   ApiTags,
 } from '@nestjs/swagger';
+import type { Response } from 'express';
 import {
   ApiCreatedData,
   ApiOkData,
@@ -35,11 +38,15 @@ import {
   type DocumentFile,
 } from './document.service.js';
 import {
+  ChunkPreviewView,
+  ChunkRuleDto,
   ChunkSettingsDto,
   DocumentChunkView,
   DocumentDetailView,
+  DocumentPreviewView,
   DocumentQueryDto,
   DocumentView,
+  PreviewChunkDto,
   UploadDocumentDto,
 } from './dto/document.dto.js';
 
@@ -73,6 +80,9 @@ export class DocumentController {
       properties: {
         file: { type: 'string', format: 'binary' },
         knowledgeId: { type: 'string' },
+        chunkMethod: { type: 'string', enum: ['CHAR', 'HEADING'] },
+        chunkSeparator: { type: 'string' },
+        chunkSize: { type: 'integer' },
       },
     },
   })
@@ -88,7 +98,21 @@ export class DocumentController {
     @UploadedFile() file: DocumentFile | undefined,
     @Body() dto: UploadDocumentDto,
   ) {
-    return this.documentService.create(user, dto.knowledgeId, file);
+    return this.documentService.create(user, dto.knowledgeId, file, dto);
+  }
+
+  @Post('chunk-preview')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermissions('rag:document:create')
+  @ApiOperation({
+    summary: '预览未入库文本的分块',
+    description: '只接受 txt、md。切分规则和入库相同。',
+    operationId: 'previewChunkText',
+  })
+  @ApiExtraModels(DocumentChunkView)
+  @ApiOkData(ChunkPreviewView)
+  previewText(@CurrentUser() user: AuthUser, @Body() dto: PreviewChunkDto) {
+    return this.documentService.previewText(user, dto);
   }
 
   @Get(':id/detail')
@@ -98,6 +122,69 @@ export class DocumentController {
   @ApiOkData(DocumentDetailView)
   findDetail(@CurrentUser() user: AuthUser, @Param('id') id: string) {
     return this.documentService.findDetail(user, id);
+  }
+
+  @Get(':id/preview')
+  @RequirePermissions('rag:document:query', 'rag:chat:query')
+  @ApiOperation({
+    summary: '文档预览',
+    description:
+      'PDF 返回短期签名地址。docx、xlsx 再请求文件接口取字节。txt、md、csv 直接返回文本。ppt 暂不预览。',
+    operationId: 'previewDocument',
+  })
+  @ApiOkData(DocumentPreviewView)
+  preview(@CurrentUser() user: AuthUser, @Param('id') id: string) {
+    return this.documentService.preview(user, id);
+  }
+
+  @Get(':id/file')
+  @RequirePermissions('rag:document:query', 'rag:chat:query')
+  @ApiOperation({ summary: '文档原文字节', operationId: 'readDocumentFile' })
+  @ApiProduces('application/octet-stream')
+  async file(
+    @CurrentUser() user: AuthUser,
+    @Param('id') id: string,
+    @Res() res: Response,
+  ) {
+    const file = await this.documentService.readOriginal(user, id);
+    res.setHeader('Content-Type', file.contentType);
+    res.setHeader('Content-Length', String(file.buffer.length));
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('Content-Disposition', contentDisposition(file.fileName));
+    res.end(file.buffer);
+  }
+
+  @Post(':id/chunk-preview')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermissions('rag:document:update')
+  @ApiOperation({
+    summary: '预览已保存文档的分块',
+    description: 'pdf 等使用解析后保存的 Markdown，不再重新解析。',
+    operationId: 'previewDocumentChunks',
+  })
+  @ApiOkData(ChunkPreviewView)
+  previewStored(
+    @CurrentUser() user: AuthUser,
+    @Param('id') id: string,
+    @Body() dto: ChunkRuleDto,
+  ) {
+    return this.documentService.previewStored(user, id, dto);
+  }
+
+  @Post(':id/rechunk')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermissions('rag:document:update')
+  @ApiOperation({
+    summary: '按新规则重新切块并更新向量',
+    operationId: 'rechunkDocument',
+  })
+  @ApiOkData(DocumentView, '已开始重新切分')
+  rechunk(
+    @CurrentUser() user: AuthUser,
+    @Param('id') id: string,
+    @Body() dto: ChunkRuleDto,
+  ) {
+    return this.documentService.rechunk(user, id, dto);
   }
 
   @Post(':id/vectorize')
@@ -131,4 +218,9 @@ export class DocumentController {
   remove(@CurrentUser() user: AuthUser, @Param('id') id: string) {
     return this.documentService.remove(user, id);
   }
+}
+
+function contentDisposition(fileName: string) {
+  const ascii = fileName.replace(/[^\x20-\x7E]/g, '_');
+  return `inline; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(fileName)}`;
 }

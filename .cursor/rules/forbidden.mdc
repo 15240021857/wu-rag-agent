@@ -1,7 +1,7 @@
 ---
 description: 禁止行为与验证
 globs: ["web/**/*"]
-alwaysApply: true
+alwaysApply: false
 ---
 
 # 严禁

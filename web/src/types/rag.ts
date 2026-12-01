@@ -1,6 +1,15 @@
 import type { PageQuery } from './api'
 
-export type ChunkMethod = 'CHAR' | 'FIXED'
+export type ChunkMethod = 'CHAR' | 'FIXED' | 'HEADING'
+
+/** 新增和调整分段时可选的两种切法。FIXED 只留给旧数据展示。 */
+export type ChunkChoice = 'CHAR' | 'HEADING'
+
+export interface ChunkRule {
+  chunkMethod: ChunkChoice
+  chunkSeparator: string
+  chunkSize: number
+}
 export type KnowledgeVisibility = 'PUBLIC' | 'CUSTOM'
 export type VectorStatus = 'PROCESSING' | 'READY' | 'FAILED'
 
@@ -52,6 +61,17 @@ export interface DocumentDetail extends KnowledgeDocument {
   chunks: DocumentChunk[]
 }
 
+export type DocumentPreviewKind = 'pdf' | 'docx' | 'xlsx' | 'csv' | 'text' | 'none'
+
+export interface DocumentPreview {
+  fileName: string
+  fileType: string
+  kind: DocumentPreviewKind
+  url: string | null
+  text: string | null
+  downloadUrl: string | null
+}
+
 export interface DocumentQuery extends PageQuery {
   knowledgeId: string
   fileName: string
@@ -63,12 +83,17 @@ export interface Citation {
   documentName: string
   chunkIndex: number
   content: string
+  /** gte-rerank-v2 相关度，越大越相关。旧记录可以没有。 */
+  score?: number
 }
 
 export interface ChatMessage {
   role: 'user' | 'assistant'
   content: string
   citations?: Citation[]
+  /** 这一轮检索过的问句，只在当前页面展示，不写入对话记录。 */
+  steps?: string[]
+  searching?: boolean
 }
 
 export interface ConversationSummary {
@@ -94,6 +119,7 @@ export interface ChatPayload {
 export type ChatStreamEvent =
   | { kind: 'text'; text: string }
   | { kind: 'citations'; citations: Citation[] }
+  | { kind: 'step'; name: string; status: 'start' | 'end'; query?: string }
   | { kind: 'error'; message: string }
   | { kind: 'conversation'; conversationId: string }
   | { kind: 'done' }

@@ -8,6 +8,7 @@ import {
   type DocumentFile,
 } from './document.service.js';
 import type { IngestQueue } from './ingest.queue.js';
+import type { OssService } from './oss.service.js';
 
 const user: AuthUser = {
   id: 'u1',
@@ -62,16 +63,25 @@ describe('DocumentService', () => {
     };
     const access = { requireReadable: vi.fn() };
     const ingestQueue = { enqueue: vi.fn(), deleteVectors: vi.fn() };
+    const oss = {
+      put: vi.fn(),
+      remove: vi.fn(),
+      read: vi.fn(),
+      ingestUrl: vi.fn(),
+      previewUrl: vi.fn(),
+      downloadUrl: vi.fn(),
+    };
     const service = new DocumentService(
       prisma as unknown as PrismaService,
       access as unknown as KnowledgeAccessService,
       ingestQueue as unknown as IngestQueue,
+      oss as unknown as OssService,
     );
-    return { prisma, access, ingestQueue, service };
+    return { prisma, access, ingestQueue, oss, service };
   }
 
   it('stores markdown and queues ingest without writing chunks', async () => {
-    const { prisma, access, ingestQueue, service } = setup();
+    const { prisma, access, ingestQueue, oss, service } = setup();
     access.requireReadable.mockResolvedValue({ id: 'kb1', name: '手册' });
     prisma.document.create.mockResolvedValue(
       savedDocument('说明.md', 'md', Buffer.byteLength('你好')),
@@ -89,10 +99,10 @@ describe('DocumentService', () => {
           fileName: '说明.md',
           fileType: 'md',
           size: Buffer.byteLength('你好'),
-          content: '你好',
-          chunkMethod: ChunkMethod.FIXED,
+          content: '',
+          chunkMethod: ChunkMethod.HEADING,
           chunkSeparator: '',
-          chunkSize: 4000,
+          chunkSize: 1024,
           vectorStatus: VectorStatus.PROCESSING,
           ready: false,
           progress: 0,
@@ -103,6 +113,15 @@ describe('DocumentService', () => {
       chunks?: unknown;
     };
     expect(data.chunks).toBeUndefined();
+    expect(oss.put).toHaveBeenCalledWith(
+      'rag/kb1/doc1/source.md',
+      Buffer.from('你好'),
+      'text/markdown; charset=utf-8',
+    );
+    expect(prisma.document.update).toHaveBeenCalledWith({
+      where: { id: 'doc1' },
+      data: { objectKey: 'rag/kb1/doc1/source.md' },
+    });
     expect(prisma.knowledge.update).not.toHaveBeenCalled();
     expect(ingestQueue.enqueue).toHaveBeenCalledWith('doc1');
     expect(result.message).toBe(DOCUMENT_ACCEPTED_MESSAGE);
@@ -127,7 +146,7 @@ describe('DocumentService', () => {
 
     expect(prisma.document.create).toHaveBeenCalledWith(
       expect.objectContaining({
-        data: expect.objectContaining({ content: '你好' }),
+        data: expect.objectContaining({ content: '' }),
       }),
     );
   });
@@ -146,7 +165,7 @@ describe('DocumentService', () => {
         data: expect.objectContaining({
           fileName: '笔记.md',
           fileType: 'md',
-          content: '你好',
+          content: '',
         }),
       }),
     );
@@ -171,7 +190,7 @@ describe('DocumentService', () => {
           fileName: '条款.pdf',
           fileType: 'pdf',
           size: raw.length,
-          content: raw.toString('base64'),
+          content: '',
         }),
       }),
     );
@@ -220,16 +239,22 @@ describe('DocumentService', () => {
   });
 
   it('deletes vectors before removing the document row', async () => {
-    const { prisma, access, ingestQueue, service } = setup();
+    const { prisma, access, ingestQueue, oss, service } = setup();
     prisma.document.findUnique.mockResolvedValue({
       id: 'doc1',
       knowledgeId: 'kb1',
       content: '你好',
+      objectKey: 'rag/kb1/doc1/source.md',
+      fileName: '说明.md',
+      fileType: 'md',
     });
     access.requireReadable.mockResolvedValue({ id: 'kb1', name: '手册' });
     const order: string[] = [];
     ingestQueue.deleteVectors.mockImplementation(async () => {
       order.push('vectors');
+    });
+    oss.remove.mockImplementation(async () => {
+      order.push('oss');
     });
     prisma.document.delete.mockImplementation(async () => {
       order.push('row');
@@ -237,7 +262,7 @@ describe('DocumentService', () => {
 
     await service.remove(user, 'doc1');
 
-    expect(order).toEqual(['vectors', 'row']);
+    expect(order).toEqual(['vectors', 'oss', 'row']);
     expect(ingestQueue.deleteVectors).toHaveBeenCalledWith('kb1', 'doc1');
     expect(prisma.document.delete).toHaveBeenCalledWith({
       where: { id: 'doc1' },

@@ -43,6 +43,7 @@ enum KnowledgeVisibility {
 enum ChunkMethod {
   CHAR
   FIXED
+  HEADING
 
   @@map("chunk_method")
 }
@@ -232,7 +233,9 @@ model Document {
   fileName       String       @map("file_name")
   fileType       String       @map("file_type")
   size           Int
-  content        String       @db.Text
+  /// 私有桶里的对象键。旧文档为空，正文仍在 content。
+  objectKey      String?      @map("object_key")
+  content        String       @default("") @db.Text
   chunkMethod    ChunkMethod  @map("chunk_method")
   chunkSeparator String       @default("") @map("chunk_separator")
   chunkSize      Int          @map("chunk_size")

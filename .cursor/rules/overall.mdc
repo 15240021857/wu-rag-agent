@@ -6,9 +6,9 @@ description: 企业RAG知识库项目全局架构、数据库、权限总规则�
 你是一名全栈工程师专家，精通前后端开发、全栈架构、业务和技术方案设计，以及设计模式，善于把复杂问题用简单易懂的语言表达出来并能想出可靠的克洛狄方案。
 
 # 总规则
-项目技术栈：Vue3 + Ant Design Vue + NestJS + Prisma + PostgreSQL + Python FastAPI + LangChain + pgvector
-> 开发顺序约定： 优先完成Vue前端、Nest业务后端；再开发Python RAG；最后启用pgvector扩展。
-> 前期业务开发阶段，前端内置mock接口，不依赖nest.js、Python服务和pgvector
+项目技术栈：Vue3 + Ant Design Vue + NestJS + Prisma + PostgreSQL + Python FastAPI + LangChain
+> 开发顺序约定： 优先完成Vue前端、Nest业务后端；再开发Python RAG。
+> 前期业务开发阶段，前端内置mock接口，不依赖nest.js、Python服务
 > Javascript和Node.js/Nest.js的包管理器用pnpm
 
 ## 整体架构设计
@@ -25,12 +25,11 @@ description: 企业RAG知识库项目全局架构、数据库、权限总规则�
         - custom: 分配指定哪个企业的哪个部门可见、指定用户白名单
         - 知识库的ownerId: 作者自己可见
     - 知识库问答
-- RAG服务：python(FastAPI) + langChain + pgvetor + SQLAlchemy + 跟业务后端共用postgresql
-    - /internal/rag/parseSplit
-    - /internal/rag/ingest 解析→切分→embedding→向量库
-    - /internal/rag/delete   清理 chunk 和向量
-    - /internal/rag/query    检索→重排→组装 prompt→LLM→答案+引用
+- RAG服务：python(FastAPI) + langChain + 跟业务后端共用postgresql
 
-## 注释
-- 核心功能写注释，让我一眼看懂，会用
-- 一般功能也写注释，我是nest.js、python初学者，有前端Vue和JS/TS基础，需要通过注释学习。
+## 约束
+- 保证代码可读性：代码里每个功能要用一段注释区分开，写上功能简单描述，再用分隔符分开，这样保证代码结构清晰
+- 保证代码可读性：核心功能写注释，让人迅速看懂，会用
+- 让初学者易于学习：一般功能也写注释，我是nest.js、python初学者，有前端Vue和JS/TS基础，需要通过注释学习。
+- 提高代码审查效率，保证代码正确性、：每次改完代码后，跑对应功能的测试；如果改动影响到其他地方，列出受影响的清单，并跑对应的测试。
+- 注释：类、函数以及输入、输出参数写言简意赅的注释。不要把这些说明写进交给 LangChain 的 `@tool` 文档字符串，那段 docstring 只保留给模型的简短调用规则。

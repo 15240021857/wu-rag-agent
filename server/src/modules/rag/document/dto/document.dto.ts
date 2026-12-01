@@ -6,6 +6,7 @@ import {
   ArrayMinSize,
   IsArray,
   IsEnum,
+  IsIn,
   IsInt,
   IsNotEmpty,
   IsOptional,
@@ -72,6 +73,48 @@ export class ChunkSettingsDto {
   chunks!: ChunkContentDto[];
 }
 
+const selectableMethods = [ChunkMethod.CHAR, ChunkMethod.HEADING] as const;
+
+/** 调整分段、以及按已保存文本预览时提交的切分参数。 */
+export class ChunkRuleDto {
+  @ApiProperty({ enum: selectableMethods })
+  @IsIn(selectableMethods, { message: '切分方式不正确' })
+  chunkMethod!: ChunkMethod;
+
+  @ApiProperty({ description: '按字符切分时填写，例如 \\n\\n' })
+  @IsString()
+  @MaxLength(20, { message: '切分字符过长' })
+  chunkSeparator!: string;
+
+  @ApiProperty({ minimum: 100, maximum: 4000 })
+  @Type(() => Number)
+  @IsInt({ message: '最大分片字符数必须是整数' })
+  @Min(100, { message: '最大分片字符数需在 100 到 4000 之间' })
+  @Max(4000, { message: '最大分片字符数需在 100 到 4000 之间' })
+  chunkSize!: number;
+}
+
+/** 上传前预览 txt、md。文件还没入库，正文由前端读出来传给这个接口。 */
+export class PreviewChunkDto extends ChunkRuleDto {
+  @ApiProperty()
+  @IsString()
+  @IsNotEmpty({ message: '文档内容为空' })
+  @MaxLength(2_000_000, { message: '文本过长' })
+  content!: string;
+
+  @ApiProperty()
+  @IsString()
+  @IsNotEmpty({ message: '请上传文档' })
+  @MaxLength(120)
+  @Trim()
+  fileName!: string;
+}
+
+export class ChunkPreviewView {
+  @ApiProperty({ type: () => [DocumentChunkView] })
+  chunks!: DocumentChunkView[];
+}
+
 export class UploadDocumentDto {
   @ApiProperty()
   @IsString()
@@ -79,6 +122,25 @@ export class UploadDocumentDto {
   @MaxLength(64)
   @Trim()
   knowledgeId!: string;
+
+  @ApiPropertyOptional({ enum: selectableMethods })
+  @IsOptional()
+  @IsIn(selectableMethods, { message: '切分方式不正确' })
+  chunkMethod?: ChunkMethod;
+
+  @ApiPropertyOptional({ description: '按字符切分时填写，例如 \\n\\n' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(20, { message: '切分字符过长' })
+  chunkSeparator?: string;
+
+  @ApiPropertyOptional({ minimum: 100, maximum: 4000 })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt({ message: '最大分片字符数必须是整数' })
+  @Min(100, { message: '最大分片字符数需在 100 到 4000 之间' })
+  @Max(4000, { message: '最大分片字符数需在 100 到 4000 之间' })
+  chunkSize?: number;
 }
 
 export class DocumentChunkView {
@@ -142,4 +204,24 @@ export class DocumentDetailView extends DocumentView {
 
   @ApiProperty({ type: () => [DocumentChunkView] })
   chunks!: DocumentChunkView[];
+}
+
+export class DocumentPreviewView {
+  @ApiProperty()
+  fileName!: string;
+
+  @ApiProperty()
+  fileType!: string;
+
+  @ApiProperty({ enum: ['pdf', 'docx', 'xlsx', 'csv', 'text', 'none'] })
+  kind!: 'pdf' | 'docx' | 'xlsx' | 'csv' | 'text' | 'none';
+
+  @ApiProperty({ nullable: true, description: 'PDF 的短期签名地址' })
+  url!: string | null;
+
+  @ApiProperty({ nullable: true, description: 'txt、md、csv 的原文' })
+  text!: string | null;
+
+  @ApiProperty({ nullable: true, description: '原文下载的短期签名地址' })
+  downloadUrl!: string | null;
 }

@@ -24,10 +24,31 @@ export function previewsAsText(fileType: string) {
   return TEXT_PREVIEW_TYPES.has(fileType.trim().toLowerCase())
 }
 
+export const DEFAULT_CHUNK_SIZE = 1024
+export const DEFAULT_CHUNK_SEPARATOR = '\\n\\n'
+
 export const CHUNK_METHOD_OPTIONS: Array<{ label: string; value: ChunkMethod }> = [
-  { label: '字符切分', value: 'CHAR' },
+  { label: '按字符', value: 'CHAR' },
+  { label: '按 Markdown 标题', value: 'HEADING' },
   { label: '固定字符切分', value: 'FIXED' },
 ]
+
+/** txt 默认按字符，md 和 pdf 等默认按标题。 */
+export function defaultChunkMethod(fileName: string): 'CHAR' | 'HEADING' {
+  return fileSuffix(fileName) === 'txt' ? 'CHAR' : 'HEADING'
+}
+
+/** 只有文本能在上传前预览分块，其它格式要等解析完成。 */
+export function canPreviewChunkFile(fileName: string) {
+  const suffix = fileSuffix(fileName)
+  return suffix === 'txt' || suffix === 'md' || suffix === 'markdown'
+}
+
+export function fileSuffix(name: string) {
+  const base = name.split(/[/\\]/).pop()?.trim().toLowerCase() ?? ''
+  const dot = base.lastIndexOf('.')
+  return dot >= 0 ? base.slice(dot + 1) : ''
+}
 
 export const VECTOR_STATUS_OPTIONS: Array<{ label: string; value: VectorStatus }> = [
   { label: '向量化中', value: 'PROCESSING' },

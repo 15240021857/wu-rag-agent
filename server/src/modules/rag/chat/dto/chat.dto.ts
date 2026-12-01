@@ -67,6 +67,9 @@ export class CitationView {
 
   @ApiProperty()
   content!: string;
+
+  @ApiPropertyOptional({ description: 'gte-rerank-v2 相关度，越大越相关' })
+  score?: number;
 }
 
 export class ChatMessageView {

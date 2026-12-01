@@ -1,12 +1,13 @@
 <script setup lang="ts">
-import { deleteDocument, fetchDocumentDetail, fetchDocuments, fetchKnowledges } from '@/api/rag'
+import { deleteDocument, fetchDocumentDetail, fetchDocumentPreview, fetchDocuments, fetchKnowledges } from '@/api/rag'
+import AdjustSegmentModal from '@/components/rag/AdjustSegmentModal.vue'
 import DocumentModal from '@/components/rag/DocumentModal.vue'
+import DocumentPreview from '@/components/rag/DocumentPreview.vue'
 import KnowledgeModal from '@/components/rag/KnowledgeModal.vue'
 import PageCard from '@/components/PageCard.vue'
 import { useTable } from '@/composables/useTable'
-import { chunkMethodLabel, previewsAsText, VECTOR_POLL_MS, VECTOR_STATUS_OPTIONS, vectorStatusLabel } from '@/constants/rag'
-import type { DocumentDetail, Knowledge, KnowledgeDocument, VectorStatus } from '@/types/rag'
-import { formatChunkNotes } from '@/utils/chunk'
+import { chunkMethodLabel, VECTOR_POLL_MS, VECTOR_STATUS_OPTIONS, vectorStatusLabel } from '@/constants/rag'
+import type { DocumentDetail, DocumentPreview as DocumentPreviewData, Knowledge, KnowledgeDocument, VectorStatus } from '@/types/rag'
 import { formatDateTime, formatFileSize } from '@/utils/format'
 import { PlusOutlined } from '@ant-design/icons-vue'
 import { message, Modal } from 'ant-design-vue'
@@ -17,10 +18,14 @@ const route = useRoute()
 const router = useRouter()
 const knowledgeOpen = ref(false)
 const documentOpen = ref(false)
+const adjustOpen = ref(false)
+const adjustDoc = ref<KnowledgeDocument | null>(null)
 const inspectOpen = ref(false)
 const inspectMode = ref<'detail' | 'preview'>('detail')
 const inspectLoading = ref(false)
 const inspectDoc = ref<DocumentDetail | null>(null)
+const previewDoc = ref<DocumentPreviewData | null>(null)
+const previewId = ref('')
 const knowledges = ref<Knowledge[]>([])
 let pollTimer = 0
 
@@ -44,7 +49,7 @@ const columns = [
   { title: '分片数', dataIndex: 'chunkCount', key: 'chunkCount', width: 80 },
   { title: '向量化状态', dataIndex: 'vectorStatus', key: 'vectorStatus', width: 120 },
   { title: '更新时间', dataIndex: 'updatedAt', key: 'updatedAt', width: 160 },
-  { title: '操作', key: 'action', width: 200, fixed: 'right' as const },
+  { title: '操作', key: 'action', width: 280, fixed: 'right' as const },
 ]
 
 const knowledgeOptions = computed(() => knowledges.value.map((item) => ({ label: item.name, value: item.id })))
@@ -101,17 +106,26 @@ function openDocument() {
 }
 
 function splitLabel(record: KnowledgeDocument) {
-  if (record.chunkMethod === 'FIXED') return `固定字符切分 / ${record.chunkSize}`
-  return `字符切分 / ${record.chunkSeparator || '\\n'} / 兜底 ${record.chunkSize}`
+  if (record.chunkMethod === 'HEADING') return `按 Markdown 标题 / ${record.chunkSize}`
+  if (record.chunkMethod === 'CHAR') return `按字符 / ${record.chunkSeparator || '\\n\\n'} / ${record.chunkSize}`
+  return `固定字符切分 / ${record.chunkSize}`
+}
+
+function openAdjust(record: KnowledgeDocument) {
+  adjustDoc.value = record
+  adjustOpen.value = true
 }
 
 async function openInspect(record: KnowledgeDocument, mode: 'detail' | 'preview') {
   inspectMode.value = mode
   inspectDoc.value = null
+  previewDoc.value = null
+  previewId.value = record.id
   inspectOpen.value = true
   inspectLoading.value = true
   try {
-    inspectDoc.value = await fetchDocumentDetail(record.id)
+    if (mode === 'preview') previewDoc.value = await fetchDocumentPreview(record.id)
+    else inspectDoc.value = await fetchDocumentDetail(record.id)
   } catch {
     inspectOpen.value = false
   } finally {
@@ -204,7 +218,7 @@ onUnmounted(stopPoll)
       :columns="columns"
       :data-source="list"
       :pagination="false"
-      :scroll="{ x: 1400 }"
+      :scroll="{ x: 1480 }"
     >
       <template #bodyCell="{ column, record }">
         <template v-if="column.key === 'fileType'">{{ String(record.fileType).toUpperCase() }}</template>
@@ -220,6 +234,15 @@ onUnmounted(stopPoll)
           <div class="row-actions">
             <a-button type="link" size="small" @click="openInspect(record, 'detail')">详情</a-button>
             <a-button type="link" size="small" @click="openInspect(record, 'preview')">预览</a-button>
+            <a-button
+              v-auth="'rag:document:update'"
+              type="link"
+              size="small"
+              :disabled="record.vectorStatus === 'PROCESSING'"
+              @click="openAdjust(record)"
+            >
+              调整分段
+            </a-button>
             <a-button v-auth="'rag:document:delete'" type="link" size="small" danger @click="onDelete(record)">删除</a-button>
           </div>
         </template>
@@ -238,10 +261,11 @@ onUnmounted(stopPoll)
     </div>
     <KnowledgeModal v-model:open="knowledgeOpen" @saved="onKnowledgeSaved" />
     <DocumentModal v-model:open="documentOpen" :knowledge-id="query.knowledgeId" @saved="load" />
+    <AdjustSegmentModal v-model:open="adjustOpen" :document="adjustDoc" @saved="load" />
     <a-modal
       :open="inspectOpen"
       :title="inspectMode === 'detail' ? '文档详情' : '预览文档'"
-      :width="860"
+      :width="inspectMode === 'preview' ? 960 : 860"
       :footer="null"
       @cancel="inspectOpen = false"
     >
@@ -260,45 +284,10 @@ onUnmounted(stopPoll)
             <a-descriptions-item label="是否就绪">{{ inspectDoc.ready ? '就绪' : '未就绪' }}</a-descriptions-item>
             <a-descriptions-item label="更新时间" :span="2">{{ formatDateTime(inspectDoc.updatedAt) }}</a-descriptions-item>
           </a-descriptions>
-          <p class="inspect-label">分片内容</p>
-          <p v-if="!inspectDoc.chunks.length" class="inspect-empty">暂无分片</p>
-          <a-textarea
-            v-else
-            class="inspect-text"
-            readonly
-            :auto-size="{ minRows: 12 }"
-            :value="formatChunkNotes(inspectDoc.chunks)"
-          />
         </template>
-        <p v-else-if="inspectDoc && !previewsAsText(inspectDoc.fileType)" class="inspect-empty">
-          该格式暂不支持原文预览
-        </p>
-        <a-textarea
-          v-else-if="inspectDoc"
-          class="inspect-text"
-          readonly
-          :auto-size="{ minRows: 12 }"
-          :value="inspectDoc.content"
-        />
+        <DocumentPreview v-else-if="previewDoc" :document-id="previewId" :preview="previewDoc" />
       </a-spin>
     </a-modal>
   </PageCard>
 </template>
 
-<style scoped lang="less">
-.inspect-label {
-  margin: 14px 0 8px;
-  color: #5c657a;
-}
-
-.inspect-empty {
-  margin: 0;
-  color: #8b93a7;
-}
-
-.inspect-text {
-  :deep(textarea) {
-    min-height: calc(1.5715em * 12 + 8px);
-  }
-}
-</style>

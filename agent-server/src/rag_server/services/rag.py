@@ -1,23 +1,30 @@
-from collections.abc import AsyncIterator
+import asyncio
 import json
 import logging
 import os
 import tempfile
+import urllib.request
+from collections.abc import AsyncIterator
 
 from langchain_core.messages import SystemMessage, HumanMessage
 from langchain_openai import ChatOpenAI
 
-from pymilvus import MilvusClient, Function, FunctionType
+from pymilvus import MilvusClient
+from rag_server.agent.kb_agent import AgentMessage, stream_kb_agent
 from rag_server.core.logging import get_logger
 from rag_server.db.milvus.milvus_init import (
     COLLECTION_NAME,
     get_milvus_client,
     reset_milvus_client,
 )
-from rag_server.utils.utils import doc_split, clean_mineru_tables
-from pymilvus import (
-    AnnSearchRequest,
+from rag_server.rag.search import (
+    delete_count_of,
+    doc_filter,
+    hybrid_search,
+    search_knowledge,
 )
+from rag_server.rag.text import message_chunk_text
+from rag_server.utils.utils import clean_mineru_tables, doc_split, restore_headers_and_footers
 from mineru import MinerU
 from rag_server.settings import settings
 
@@ -71,19 +78,74 @@ class RagService:
             self.minerU = MinerU(api_key)
         return self.minerU
 
-    # 接收文件，切分，向量化，入库
-    async def add_chunk(self, file, name: str, kb_id: str, doc_id: str):
-        md_contents, file_suffix = await self._load_file_to_markdown(file, name)
-        split_docs = doc_split(md_contents, name, file_suffix)
+    # 接收文件或 OSS 签名地址，切分，向量化，入库。
+    # chunk_method：CHAR 按字符，HEADING 按 Markdown 标题。pdf 等会先转成 Markdown 再用这个方式切。
+    async def add_chunk(
+        self,
+        file,
+        name: str,
+        kb_id: str,
+        doc_id: str,
+        file_url: str = "",
+        chunk_method: str = "",
+        chunk_separator: str = "",
+        chunk_size: int = 1024,
+    ):
+        md_contents, file_suffix = await self._load_file_to_markdown(file, name, file_url)
+        return self._insert_chunks(
+            md_contents,
+            name,
+            file_suffix,
+            kb_id,
+            doc_id,
+            chunk_method,
+            chunk_separator,
+            chunk_size,
+        )
+
+    # 已经有解析后的文本时用这个。调整分段不再把 pdf 交给 MinerU。
+    def add_text(
+        self,
+        content: str,
+        name: str,
+        kb_id: str,
+        doc_id: str,
+        chunk_method: str = "",
+        chunk_separator: str = "",
+        chunk_size: int = 1024,
+    ):
+        return self._insert_chunks(
+            content,
+            name,
+            suffix_of(name),
+            kb_id,
+            doc_id,
+            chunk_method,
+            chunk_separator,
+            chunk_size,
+        )
+
+    def _insert_chunks(
+        self,
+        content: str,
+        name: str,
+        file_suffix: str,
+        kb_id: str,
+        doc_id: str,
+        chunk_method: str,
+        chunk_separator: str,
+        chunk_size: int,
+    ):
+        texts = doc_split(content, name, file_suffix, chunk_method, chunk_separator, chunk_size)
         chunk_data = [
             {
-                "content": chunk.page_content,
+                "content": text,
                 "kb_id": kb_id,
                 "doc_id": doc_id,
             }
-            for chunk in split_docs
+            for text in texts
         ]
-        log.info(f"chunk_data: {chunk_data}")
+        log.info("insert chunks doc=%s count=%s", doc_id, len(chunk_data))
         client = self.get_client()
         res = client.insert(
             collection_name=self.collection_name,
@@ -100,6 +162,7 @@ class RagService:
             "message": "success",
             "name": name,
             "file_type": file_suffix,
+            "content": content,
             "res": insert_result,
             "docs_chunks": chunk_data,
         }
@@ -114,7 +177,6 @@ class RagService:
     ) -> AsyncIterator[str]:
         del doc_id
         print(f"{query} retrieve starting========================")
-        # 拿到检索拼接messages + 引用来源citations
         messages, citations = self._getRetrieveMessages(query, kb_id, system_prompt)
         model = self.get_chat_model()
         return self._iter_answer_events(messages, model, citations)
@@ -124,7 +186,7 @@ class RagService:
         self,
         messages,
         model: ChatOpenAI,
-        citations: list[dict[str, str | int]] | None = None,
+        citations: list[dict[str, str | int | float]] | None = None,
     ) -> AsyncIterator[str]:
         if citations:
             payload = json.dumps({"citations": citations}, ensure_ascii=False)
@@ -161,8 +223,24 @@ class RagService:
             "code": 200,
             "message": "success",
             "answer": answer,
-            # "res": rerank_res,
         }
+
+    # 知识库问答 Agent。模型通过 search_kb 调用同一份混合检索。
+    # 历史消息由调用方传入，这里不使用 checkpointer。
+    def agent_stream(
+        self,
+        kb_id: str,
+        system_prompt: str,
+        messages: list[AgentMessage],
+    ) -> AsyncIterator[str]:
+        model = self.get_chat_model()
+        client = self.get_client()
+        collection = self.collection_name
+
+        def search(query: str, knowledge_id: str):
+            return hybrid_search(client, collection, query, knowledge_id)
+
+        return stream_kb_agent(model, search, kb_id, system_prompt, messages)
 
     # 按知识库 + 文档删除向量。文档还没入库时 delete_count 为 0，也算成功。
     def delete_doc_vectors(self, kb_id: str, doc_id: str) -> dict[str, int]:
@@ -194,183 +272,82 @@ class RagService:
             "collection_name": collection_name,
             "dropped": existed,
         }
-    # rag检索拿到拼接资料+问题messages：检索召回-重排-拼接
+    # 旧问答仍是一次检索后直接生成。检索函数和 Agent 共用。
     def _getRetrieveMessages(self, query: str, kb_id: str, system_prompt: str):
-        dense_req = dense_request(query, kb_id, 10)
-        sparse_req = sparse_request(query, kb_id, 10)
-        ranker = dashscopeReranker(query)
-        client = self.get_client()
-        # cross-encoder的方式 将稠密和稀疏检索召回结果交给千问rerank重排
-        rerank_res = client.hybrid_search(
-            collection_name=self.collection_name,
-            reqs=[dense_req, sparse_req],
-            ranker=ranker,
-            limit=2,
-            output_fields=["content", "kb_id", "doc_id"],
+        context, citations = search_knowledge(
+            self.get_client(),
+            self.collection_name,
+            query,
+            kb_id,
         )
-        # 拿到rerank 最终chunks
-        hits = rerank_res[0] if rerank_res else []
-        context, citations = format_sources(hits)
         prompt = system_prompt.strip() or DEFAULT_SYSTEM_PROMPT
         material = context or "（没有检索到资料）"
         messages = [
             SystemMessage(f"{prompt}\n{CITE_RULE}"),
             HumanMessage(f"用户问题：{query}\n\n资料：\n{material}"),
         ]
-        # print(f"messages:================ {messages}")
         return messages, citations
-    # 加载文件，转成md内容，注意txt后缀文件原样返回,支持md, pdf, pdf(ocr), docx, xlsx, csv, ppt等，
-    async def _load_file_to_markdown(self, file, file_name: str,) -> tuple[str, str]:
-        file_suffix = file.filename.split(".")[-1]
+    # 加载文件，转成 md。txt、md 自己解码；pdf、docx、xlsx、csv、ppt 把本地路径或 HTTPS 地址交给 MinerU。
+    async def _load_file_to_markdown(self, file, file_name: str, file_url: str = "") -> tuple[str, str]:
+        file_suffix = suffix_of(file_name)
+        if file_url:
+            if file_suffix in ("txt", "md"):
+                data = await asyncio.to_thread(download_https, file_url)
+                return data.decode("utf-8-sig"), file_suffix
+            if file_suffix in ("pdf", "docx", "xlsx", "csv", "ppt"):
+                markdown = self.markdown_from_mineru(file_url, file_suffix)
+                return markdown, file_suffix
+            raise ValueError(f"unsupported file type: {file_suffix}")
+        if file is None:
+            raise ValueError("file or file_url is required")
         logging.info(f"file=========================================: {file}")
-        file_type_list = ["pdf", "docx", "xlsx", "csv", "ppt"]
-        # 读出二进制数据
         data = await file.read()
-        md_content = ""
         if file_suffix == "txt":
-            txt_content = data.decode("utf-8-sig")
-            return txt_content, file_suffix
+            return data.decode("utf-8-sig"), file_suffix
         if file_suffix == "md":
-            md_content = data.decode("utf-8-sig")
-            return md_content, file_suffix
-
-        if file_suffix in file_type_list:
-            # ================用miner-处理文件，返回markdown内容===============
-            # 先存tempfile临时文件，解析后删除
-            with tempfile.NamedTemporaryFile(delete=False, suffix=f'.{file_suffix}') as temp:
+            return data.decode("utf-8-sig"), file_suffix
+        if file_suffix in ("pdf", "docx", "xlsx", "csv", "ppt"):
+            with tempfile.NamedTemporaryFile(delete=False, suffix=f".{file_suffix}") as temp:
                 temp.write(data)
                 temp_path = temp.name
             try:
-                # 扫描版 pdf 没有单独后缀。MinerU 只有显式传入 ocr 才会带上 is_ocr。
-                if file_suffix == "pdf":
-                    md_result = self.get_minerU().extract(temp_path, ocr=True)
-                else:
-                    md_result = self.get_minerU().extract(temp_path)
-                md_content = clean_mineru_tables(md_result.markdown)
-
-                # logging.info(f"minerU md_content=======: {md_content}")
-                return md_content, file_suffix
-            except Exception as e:
-                logging.error(f"minerU error=======: {e}")
-                return "", file_suffix
+                return self.markdown_from_mineru(temp_path, file_suffix), file_suffix
             finally:
                 os.remove(temp_path)
         raise ValueError(f"unsupported file type: {file_suffix}")
 
+    def markdown_from_mineru(self, source: str, file_suffix: str) -> str:
+        try:
+            # source 可以是本地临时文件，也可以是 OSS 签名 URL。扫描版 pdf 必须显式打开 ocr。
+            if file_suffix == "pdf":
+                md_result = self.get_minerU().extract(source, ocr=True)
+            else:
+                md_result = self.get_minerU().extract(source)
+            markdown = clean_mineru_tables(md_result.markdown or "")
+            # 页眉页脚写回全文。返回给 Nest 的 content 带上它们，重切时不必再调 MinerU。
+            return restore_headers_and_footers(markdown, md_result.content_list)
+        except Exception as exc:
+            logging.error(f"minerU error=======: {exc}")
+            return ""
+
 rag_service = RagService()
 
-# 从rerank最终chunks中拿到content原文 + 引用
-def format_sources(hits: object) -> tuple[str, list[dict[str, str | int]]]:
-    if not isinstance(hits, list):
-        return "", []
-    blocks: list[str] = []
-    citations: list[dict[str, str | int]] = []
-    for hit in hits:
-        entity = hit_entity(hit)
-        content = str(entity.get("content") or "").strip()
-        if not content:
-            continue
-        number = len(citations) + 1
-        citations.append(
-            {
-                "documentId": str(entity.get("doc_id") or ""),
-                "chunkIndex": number - 1,
-                "content": content,
-            }
-        )
-        blocks.append(f"[{number}]\n{content}")
-    return "\n\n".join(blocks), citations
 
-
-def hit_entity(hit: object) -> dict[str, object]:
-    entity = hit.get("entity") if isinstance(hit, dict) else getattr(hit, "entity", None)
-    if isinstance(entity, dict):
-        return entity
-    return {}
-
-# 处理流式内容块
-def message_chunk_text(content: object) -> str:
-    if isinstance(content, str):
-        return content
-    if not isinstance(content, list):
+def suffix_of(file_name: str) -> str:
+    if "." not in file_name:
         return ""
-    parts: list[str] = []
-    for block in content:
-        if isinstance(block, str):
-            parts.append(block)
-            continue
-        if isinstance(block, dict):
-            text = block.get("text")
-            if isinstance(text, str):
-                parts.append(text)
-    return "".join(parts)
+    return file_name.rsplit(".", 1)[-1].lower()
 
 
-def milvus_quote(value: str) -> str:
-    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
-    return f'"{escaped}"'
+def download_https(url: str) -> bytes:
+    """txt、md 由 Python 自己下载。MinerU 只接收 https 签名地址，这里同样拒绝其它协议。"""
+    if not url.startswith("https://"):
+        raise ValueError("file_url must be https")
+    request = urllib.request.Request(url, method="GET")
+    with urllib.request.urlopen(request, timeout=60) as response:
+        data = response.read(10 * 1024 * 1024 + 1)
+    if len(data) > 10 * 1024 * 1024:
+        raise ValueError("file too large")
+    return data
 
 
-def kb_filter(kb_id: str) -> str:
-    return f"kb_id == {milvus_quote(kb_id)}"
-
-
-def doc_filter(kb_id: str, doc_id: str) -> str:
-    return f"kb_id == {milvus_quote(kb_id)} and doc_id == {milvus_quote(doc_id)}"
-
-
-def delete_count_of(result: object) -> int:
-    if isinstance(result, dict):
-        raw = result.get("delete_count", result.get("delete_cnt", 0))
-    else:
-        raw = getattr(result, "delete_count", getattr(result, "delete_cnt", 0))
-    return int(raw or 0)
-
-
-def dense_request(query_embedding, kb_id: str, limit=10):
-    req = AnnSearchRequest(
-        data=[query_embedding],
-        anns_field="dense",
-        param={"metric_type": "COSINE"},
-        filter=kb_filter(kb_id),
-        limit=limit,
-    )
-    return req
-
-
-def sparse_request(query_embedding, kb_id: str, limit=10):
-    req = AnnSearchRequest(
-        data=[query_embedding],
-        anns_field="sparse",
-        param={"metric_type": "BM25"},
-        filter=kb_filter(kb_id),
-        limit=limit,
-    )
-    return req
-
-
-def rrfRanker():
-    return Function(
-        name="rrf",
-        input_field_names=[],
-        function_type=FunctionType.RERANK,
-        params={
-            "reranker": "rrf",
-            "k": 10,
-        },
-    )
-
-# 阿里千问reranker
-def dashscopeReranker(query):
-    return Function(
-        name="dashscope",
-        input_field_names=["content"],
-        function_type=FunctionType.RERANK,
-        params={
-            "reranker": "model",
-            "provider": "ali",
-            "model_name": "gte-rerank-v2",
-            "queries": [query],
-            "max_client_batch_size": 128,
-        },
-    )

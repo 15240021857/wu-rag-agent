@@ -108,3 +108,33 @@ sequenceDiagram
   Web->>Nest: 请求预览
   Nest->>Web: 更短的 inline 签名 URL 或 IMM token
 ```
+
+## 知识库向量相似分数解读
+
+### 引用来源带上重排分数并过滤低相关分块
+
+混合检索在 [agent-server/src/rag_server/rag/search.py](agent-server/src/rag_server/rag/search.py) 里先做稠密（COSINE）和稀疏（BM25）召回，再交给 `gte-rerank-v2`。千问这个模型返回的是 `relevance_score`，不是向量距离。
+
+Milvus 把最终用来排序的数一律放在命中的 `distance` 字段里，字段名不代表几何距离。对 `gte-rerank-v2`：
+
+- 范围大约是 **0 到 1**
+- **越大越相关**，越小越不相关
+- 它不是概率。0.5 不是“一半相似”，只是模型打出来的相关度
+- 重排之后，原来的余弦距离和 BM25 分已经不再使用，只看这个分
+
+经验分档，用来定过滤线，需要用真实问答再调：
+
+- **0.7 及以上**：和问句很贴，适合引用
+- **0.3 到 0.7**：有关系，多数还能用
+- **0.3 以下**：通常是蹭到关键词的弱相关或无关块
+
+起步阈值用常量 `MIN_RERANK_SCORE = 0.3`。分数会显示在引用来源上，看几轮真实结果后改这一个数即可。
+
+```mermaid
+flowchart LR
+  recall[稠密加稀疏召回] --> rerank[gte-rerank-v2]
+  rerank --> score["distance 实为相关度 0到1"]
+  score --> filter["低于 0.3 丢掉"]
+  filter --> model[交给模型的资料]
+  filter --> front[带 score 的引用]
+```

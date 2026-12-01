@@ -11,7 +11,10 @@ import { DeleteOutlined, FileAddOutlined, FilePdfOutlined, FileTextOutlined, Plu
 import { message, Modal } from 'ant-design-vue'
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 
-const DEFAULT_PROMPT = '你是企业知识库助手。根据资料回答，资料没有的兜底回答在资料中没找到相关内容，回答里用资料编号标注依据。'
+const DEFAULT_PROMPT = `- 你是企业知识库助手。根据资料回答，资料没有的兜底回答在资料中没找到相关内容，
+- 回答里用资料编号标注依据。
+- 如果提问有不明确的地方，要先引导用户补充信息，禁止乱回答，禁止编造信息。
+- 只回答用户提问的这个归属者的文件内容，不要透露不属于这个归属者的内容。注意其他归属者的隐私。`
 
 const knowledges = ref<Knowledge[]>([])
 const conversations = ref<ConversationSummary[]>([])
@@ -140,6 +143,12 @@ async function send() {
         messages: history,
       },
       (event) => {
+        if (event.kind === 'step') {
+          if (event.status === 'start' && event.query) addStep(event.query)
+          if (event.status === 'end') setSearching(false)
+          void scrollBottom()
+          return
+        }
         if (event.kind === 'citations') {
           setCitations(event.citations)
           void scrollBottom()
@@ -184,6 +193,24 @@ function appendAnswer(text: string) {
   const last = next[next.length - 1]
   if (!last || last.role !== 'assistant') return
   next[next.length - 1] = { ...last, content: last.content + text }
+  messages.value = next
+}
+
+function addStep(query: string) {
+  const next = messages.value.slice()
+  const last = next[next.length - 1]
+  if (!last || last.role !== 'assistant') return
+  const steps = last.steps ?? []
+  if (steps.at(-1) === query) return
+  next[next.length - 1] = { ...last, searching: true, steps: [...steps, query] }
+  messages.value = next
+}
+
+function setSearching(searching: boolean) {
+  const next = messages.value.slice()
+  const last = next[next.length - 1]
+  if (!last || last.role !== 'assistant') return
+  next[next.length - 1] = { ...last, searching }
   messages.value = next
 }
 
@@ -318,6 +345,8 @@ onUnmounted(stopPoll)
             v-if="item.role === 'assistant'"
             :content="item.content"
             :citations="item.citations"
+            :steps="item.steps"
+            :searching="item.searching"
             :pending="asking && index === messages.length - 1 && !item.content"
             @open="openCite"
           />

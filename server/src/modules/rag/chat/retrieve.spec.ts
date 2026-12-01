@@ -25,6 +25,38 @@ describe('readSse', () => {
     expect(parsed.rest).toBe('data: {"text":');
   });
 
+  it('reads a retrieve step without treating it as answer text', () => {
+    const parsed = readSse(
+      'data: {"step":{"name":"retrieve","status":"start","query":"年假怎么算"}}\n\n',
+    );
+
+    expect(parsed.pieces).toEqual([
+      {
+        kind: 'step',
+        name: 'retrieve',
+        status: 'start',
+        query: '年假怎么算',
+      },
+    ]);
+  });
+
+  it('keeps a rerank score and still reads citations without one', () => {
+    const parsed = readSse(
+      'data: {"citations":[{"documentId":"d1","chunkIndex":0,"content":"原文","score":0.82},{"documentId":"d2","chunkIndex":1,"content":"旧引用"},{"documentId":"d3","chunkIndex":2,"content":"坏分","score":"high"}]}\n\n',
+    );
+
+    expect(parsed.pieces).toEqual([
+      {
+        kind: 'citations',
+        citations: [
+          { documentId: 'd1', chunkIndex: 0, content: '原文', score: 0.82 },
+          { documentId: 'd2', chunkIndex: 1, content: '旧引用' },
+          { documentId: 'd3', chunkIndex: 2, content: '坏分' },
+        ],
+      },
+    ]);
+  });
+
   it('reads citation events and skips incomplete items', () => {
     const parsed = readSse(
       'data: {"citations":[{"documentId":"d1","chunkIndex":0,"content":"原文"},{"content":"缺文档"}]}\n\n',

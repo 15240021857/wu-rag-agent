@@ -1,7 +1,7 @@
 ---
 description: 技术栈与整体架构
 globs: ["web/src/**/*", "web/vite.config.*", "web/package.json"]
-alwaysApply: true
+alwaysApply: false
 ---
 
 你是前端技术专家，这个前端界面我想做的美观大方，用户体验好，代码简单易懂。
@@ -25,5 +25,3 @@ alwaysApply: true
 ## 组件化
 核心功能如问答聊天页，我希望抽成可复用的组件，方便以后抽到组件库中可以跨项目复用。
 
-## 约束
-- 写功能函数，写一下简洁易懂的注释，让人迅速看懂，会用

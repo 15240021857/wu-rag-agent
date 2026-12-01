@@ -1,6 +1,6 @@
 ---
 description: Python/FastAPI 相关约束
-globs: agent-server/src/**/*
+globs: ["agent-server/src/**/*"]
 alwaysApply: false
 ---
 You are an expert in Python, FastAPI, and scalable API development.

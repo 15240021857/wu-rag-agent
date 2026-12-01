@@ -5,12 +5,11 @@ import { ChunkMethod } from '@prisma/client';
 export const DOCUMENT_TYPE_MESSAGE =
   '仅支持 txt、md、pdf、docx、xlsx、csv、ppt';
 
-/** 这些后缀按 UTF-8 文本存进 content，预览直接显示原文。 */
+/** 这些后缀是 UTF-8 文本。新文件放在 OSS，旧文件的原文仍在 content。 */
 const TEXT_TYPES = new Set(['txt', 'md']);
 
 /**
- * 这些后缀不能当文本解码。content 暂存 base64，入库时还原成原字节。
- * csv 也在这里：Python 把 csv 交给 MinerU，不能先转成 UTF-8 字符串。
+ * 这些后缀按原字节保存。csv 也在这里：Python 把 csv 交给 MinerU，不能先转成字符串。
  */
 const BINARY_TYPES = new Set(['pdf', 'docx', 'xlsx', 'csv', 'ppt']);
 
@@ -40,7 +39,22 @@ export function isBinaryFileType(fileType: string) {
   return BINARY_TYPES.has(normalizeFileType(fileType));
 }
 
-/** 按库里的 fileType 把 content 还原成要发给 Python 的字节。 */
+/** 上传到 OSS、以及预览响应时使用的 Content-Type。 */
+const CONTENT_TYPES: Record<string, string> = {
+  txt: 'text/plain; charset=utf-8',
+  md: 'text/markdown; charset=utf-8',
+  pdf: 'application/pdf',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  csv: 'text/csv; charset=utf-8',
+  ppt: 'application/vnd.ms-powerpoint',
+};
+
+export function contentTypeOf(fileType: string) {
+  return CONTENT_TYPES[normalizeFileType(fileType)] ?? 'application/octet-stream';
+}
+
+/** 旧文档没有 objectKey 时，按 fileType 把 content 还原成原字节。 */
 export function documentBytes(fileType: string, content: string) {
   return isBinaryFileType(fileType)
     ? Buffer.from(content, 'base64')
@@ -78,6 +92,65 @@ export function toIngestFileName(fileName: string) {
 
 export function separatorOf(input: ChunkDraft) {
   return input.chunkMethod === ChunkMethod.CHAR ? input.chunkSeparator : '';
+}
+
+export const DEFAULT_CHUNK_SIZE = 1024;
+export const DEFAULT_CHUNK_SEPARATOR = '\\n\\n';
+
+/** 上传时没选切分方式：txt 按字符，md 和 pdf 等按标题。 */
+export function defaultChunkMethod(fileType: string) {
+  return normalizeFileType(fileType) === 'txt'
+    ? ChunkMethod.CHAR
+    : ChunkMethod.HEADING;
+}
+
+/**
+ * 整理界面传来的切分参数。
+ * 按字符必须有分隔符；按标题不保存分隔符。
+ */
+export function resolveChunkRule(
+  fileType: string,
+  input?: {
+    chunkMethod?: ChunkMethod;
+    chunkSeparator?: string;
+    chunkSize?: number;
+  },
+) {
+  const chunkMethod = input?.chunkMethod ?? defaultChunkMethod(fileType);
+  if (chunkMethod !== ChunkMethod.CHAR && chunkMethod !== ChunkMethod.HEADING) {
+    throw new BadRequestException('切分方式不正确');
+  }
+  const chunkSize = input?.chunkSize ?? DEFAULT_CHUNK_SIZE;
+  if (
+    !Number.isInteger(chunkSize) ||
+    chunkSize < 100 ||
+    chunkSize > 4000
+  ) {
+    throw new BadRequestException('最大分片字符数需在 100 到 4000 之间');
+  }
+  const chunkSeparator =
+    chunkMethod === ChunkMethod.CHAR
+      ? input?.chunkSeparator?.trim() || DEFAULT_CHUNK_SEPARATOR
+      : '';
+  if (chunkSeparator.length > 20) {
+    throw new BadRequestException('切分字符过长');
+  }
+  return { chunkMethod, chunkSeparator, chunkSize };
+}
+
+/**
+ * pdf 等文件解析完成后，Markdown 写在 content，原文仍在 OSS。
+ * 没有换行的内容是旧的 base64，不能拿来切块。
+ */
+export function storedParsedText(
+  fileType: string,
+  content: string,
+  objectKey: string | null,
+) {
+  if (!isBinaryFileType(fileType) || !objectKey) return '';
+  const text = content.trim();
+  if (!text.includes('\n')) return '';
+  return content;
 }
 
 export function assertChunks(content: string, input: ChunkDraft) {

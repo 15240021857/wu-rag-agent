@@ -3,6 +3,7 @@ import { VectorStatus } from '@prisma/client';
 import type { AppConfig } from '../../../config/configuration.js';
 import type { PrismaService } from '../../../common/prisma/prisma.service.js';
 import { IngestQueue } from './ingest.queue.js';
+import type { OssService } from './oss.service.js';
 
 describe('IngestQueue', () => {
   const fetchMock = vi.fn();
@@ -25,6 +26,7 @@ describe('IngestQueue', () => {
         fileName: string;
         fileType: string;
         content: string;
+        objectKey: string | null;
         vectorStatus: VectorStatus;
       }
     >();
@@ -44,8 +46,17 @@ describe('IngestQueue', () => {
     const config = {
       get: vi.fn(() => 'http://rag.test/'),
     } as unknown as ConfigService<AppConfig, true>;
-    const queue = new IngestQueue(prisma as unknown as PrismaService, config);
-    return { prisma, docs, queue };
+    const oss = {
+      ingestUrl: vi.fn(
+        (key: string) => `https://oss.example/${key}?signature=1`,
+      ),
+    };
+    const queue = new IngestQueue(
+      prisma as unknown as PrismaService,
+      config,
+      oss as unknown as OssService,
+    );
+    return { prisma, docs, oss, queue };
   }
 
   function processing(id: string, content: string) {
@@ -55,6 +66,7 @@ describe('IngestQueue', () => {
       fileName: `${id}.md`,
       fileType: 'md',
       content,
+      objectKey: null,
       vectorStatus: VectorStatus.PROCESSING,
     };
   }
@@ -63,6 +75,9 @@ describe('IngestQueue', () => {
     const { prisma, docs, queue } = setup();
     docs.set('doc1', processing('doc1', '# 标题'));
     fetchMock.mockImplementation(async (url: string, init: RequestInit) => {
+      if (String(url).includes('deleteDocVectors')) {
+        return new Response('{}', { status: 200 });
+      }
       expect(url).toBe('http://rag.test/internal/rag/ingestDocFile');
       const body = init.body as FormData;
       expect(body.get('name')).toBe('doc1.md');
@@ -92,6 +107,33 @@ describe('IngestQueue', () => {
     });
   });
 
+  it('sends a signed url when the file is in oss', async () => {
+    const { docs, oss, queue } = setup();
+    docs.set('doc1', {
+      ...processing('doc1', ''),
+      fileName: '条款.pdf',
+      fileType: 'pdf',
+      objectKey: 'rag/kb1/doc1/source.pdf',
+    });
+    fetchMock.mockImplementation(async (url: string, init: RequestInit) => {
+      if (String(url).includes('deleteDocVectors')) {
+        return new Response('{}', { status: 200 });
+      }
+      const body = init.body as FormData;
+      expect(body.get('file')).toBeNull();
+      expect(body.get('file_url')).toBe(
+        'https://oss.example/rag/kb1/doc1/source.pdf?signature=1',
+      );
+      expect(body.get('name')).toBe('条款.pdf');
+      return new Response('{}', { status: 200 });
+    });
+
+    queue.enqueue('doc1');
+    await queue.whenIdle();
+
+    expect(oss.ingestUrl).toHaveBeenCalledWith('rag/kb1/doc1/source.pdf');
+  });
+
   it('sends the original pdf bytes instead of the stored base64', async () => {
     const raw = Buffer.from('%PDF-1.4 scanned');
     const { docs, queue } = setup();
@@ -101,9 +143,13 @@ describe('IngestQueue', () => {
       fileName: '条款.PDF',
       fileType: 'pdf',
       content: raw.toString('base64'),
+      objectKey: null,
       vectorStatus: VectorStatus.PROCESSING,
     });
-    fetchMock.mockImplementation(async (_url: string, init: RequestInit) => {
+    fetchMock.mockImplementation(async (url: string, init: RequestInit) => {
+      if (String(url).includes('deleteDocVectors')) {
+        return new Response('{}', { status: 200 });
+      }
       const body = init.body as FormData;
       expect(body.get('name')).toBe('条款.pdf');
       const file = body.get('file');
@@ -123,9 +169,15 @@ describe('IngestQueue', () => {
     const { prisma, docs, queue } = setup();
     docs.set('a', processing('a', '甲'));
     docs.set('b', processing('b', '乙'));
-    fetchMock
-      .mockRejectedValueOnce(new Error('down'))
-      .mockResolvedValueOnce(new Response(null, { status: 200 }));
+    let ingestCalls = 0;
+    fetchMock.mockImplementation(async (url: string) => {
+      if (String(url).includes('deleteDocVectors')) {
+        return new Response('{}', { status: 200 });
+      }
+      ingestCalls += 1;
+      if (ingestCalls === 1) throw new Error('down');
+      return new Response(null, { status: 200 });
+    });
 
     queue.enqueue('a');
     queue.enqueue('b');
@@ -156,7 +208,10 @@ describe('IngestQueue', () => {
     docs.set('b', processing('b', '乙'));
     prisma.document.findMany.mockResolvedValue([{ id: 'a' }, { id: 'b' }]);
     const seen: string[] = [];
-    fetchMock.mockImplementation(async (_url: string, init: RequestInit) => {
+    fetchMock.mockImplementation(async (url: string, init: RequestInit) => {
+      if (String(url).includes('deleteDocVectors')) {
+        return new Response('{}', { status: 200 });
+      }
       const docId = (init.body as FormData).get('doc_id');
       if (typeof docId !== 'string') throw new Error('缺少 doc_id');
       seen.push(docId);
@@ -208,6 +263,6 @@ describe('IngestQueue', () => {
     await queue.whenIdle();
 
     expect(prisma.document.update).not.toHaveBeenCalled();
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 });

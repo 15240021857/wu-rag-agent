@@ -102,10 +102,10 @@ export class ChatService {
       throw new BadRequestException('请输入问题');
     }
 
-    const upstream = await this.openRetrieve(
-      latest.content.trim(),
+    const upstream = await this.openAgent(
       knowledge.id,
       dto.systemPrompt,
+      history.slice(-6),
     );
     this.startSse(res);
 
@@ -154,23 +154,28 @@ export class ChatService {
     if (!existing) throw new NotFoundException('对话不存在');
   }
 
-  private async openRetrieve(
-    query: string,
+  // 把近几轮对话交给知识库 Agent。完整记录仍写在 chat_messages，这里最多带 6 条。
+  private async openAgent(
     kbId: string,
     systemPrompt: string,
+    messages: StoredMessage[],
   ): Promise<ReadableStream<Uint8Array>> {
     const base = this.config
       .get('ragBaseUrl', { infer: true })
       .replace(/\/$/, '');
-    const body = new FormData();
-    body.set('query', query);
-    body.set('kb_id', kbId);
-    body.set('system_prompt', systemPrompt);
     let response: globalThis.Response;
     try {
-      response = await fetch(`${base}/internal/rag/retrieve`, {
+      response = await fetch(`${base}/internal/rag/agent`, {
         method: 'POST',
-        body,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          kb_id: kbId,
+          system_prompt: systemPrompt,
+          messages: messages.map((item) => ({
+            role: item.role,
+            content: item.content,
+          })),
+        }),
       });
     } catch (error) {
       this.logger.error(error);
@@ -215,6 +220,19 @@ export class ChatService {
         }
         continue;
       }
+      if (piece.kind === 'step') {
+        this.writeSse(
+          res,
+          JSON.stringify({
+            step: {
+              name: piece.name,
+              status: piece.status,
+              ...(piece.query ? { query: piece.query } : {}),
+            },
+          }),
+        );
+        continue;
+      }
       if (piece.kind === 'error') {
         this.writeSse(res, JSON.stringify({ error: piece.message }));
         return { answer: next, citations: named, finished: true };
@@ -244,6 +262,7 @@ export class ChatService {
       documentName: names.get(item.documentId) ?? '未命名文档',
       chunkIndex: item.chunkIndex,
       content: item.content,
+      ...(item.score === undefined ? {} : { score: item.score }),
     }));
   }
 
@@ -370,6 +389,7 @@ function toCitationJson(citations: CitationView[]): Prisma.InputJsonValue {
     documentName: item.documentName,
     chunkIndex: item.chunkIndex,
     content: item.content,
+    ...(item.score === undefined ? {} : { score: item.score }),
   }));
 }
 
@@ -418,11 +438,16 @@ function readCitations(
     ) {
       continue;
     }
+    const score =
+      typeof item.score === 'number' && Number.isFinite(item.score)
+        ? item.score
+        : undefined;
     citations.push({
       documentId: item.documentId,
       documentName: item.documentName,
       chunkIndex: item.chunkIndex,
       content: item.content,
+      ...(score === undefined ? {} : { score }),
     });
   }
   return citations.length ? citations : undefined;
