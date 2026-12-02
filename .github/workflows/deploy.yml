@@ -1,4 +1,4 @@
-# 推到 main 后构建三个镜像，推到阿里云杭州容器镜像仓库，再 SSH 到 ECS 拉取启动。
+# 推到 master 后构建三个镜像，推到阿里云杭州容器镜像仓库，再 SSH 到 ECS 拉取启动。
 # 密钥放在 GitHub Environment「production」的 Secrets，地址放 Variables。
 # 第一次需要在 Actions 页面手动运行，并打开 seed，才会创建 admin / 123456。
 
@@ -6,7 +6,7 @@ name: deploy
 
 on:
   push:
-    branches: [main]
+    branches: [master]
   workflow_dispatch:
     inputs:
       seed:
