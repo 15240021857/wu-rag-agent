@@ -1,3 +1,5 @@
+import { createReadStream } from 'node:fs';
+import { stat } from 'node:fs/promises';
 import {
   BadGatewayException,
   BadRequestException,
@@ -30,6 +32,11 @@ import {
 import { IngestQueue } from './ingest.queue.js';
 import { documentObjectKey, OssService } from './oss.service.js';
 import {
+  DIRECT_UPLOAD_BYTES,
+  MAX_DOCUMENT_BYTES,
+  UPLOAD_CHUNK_BYTES,
+} from './document-limits.js';
+import {
   ChunkRuleDto,
   ChunkSettingsDto,
   DocumentDetailView,
@@ -40,7 +47,7 @@ import {
   type ChunkPreviewView,
 } from './dto/document.dto.js';
 
-export const MAX_DOCUMENT_BYTES = 10 * 1024 * 1024;
+export { DIRECT_UPLOAD_BYTES, MAX_DOCUMENT_BYTES, UPLOAD_CHUNK_BYTES };
 export const DOCUMENT_ACCEPTED_MESSAGE = '上传完成，等待向量化';
 
 /** multer 交给业务层的上传文件，二进制和文本都先留在 buffer 里。 */
@@ -179,6 +186,83 @@ export class DocumentService {
       savedId = saved.id;
       objectKey = documentObjectKey(knowledge.id, saved.id, fileType);
       await this.oss.put(objectKey, file.buffer, contentTypeOf(fileType));
+      await this.prisma.document.update({
+        where: { id: saved.id },
+        data: { objectKey },
+      });
+      this.ingestQueue.enqueue(saved.id);
+      return {
+        message: DOCUMENT_ACCEPTED_MESSAGE,
+        data: toDocumentView(saved),
+      };
+    } catch (error) {
+      if (objectKey) {
+        await this.oss.remove(objectKey).catch((cleanupError: unknown) => {
+          this.logger.error(cleanupError);
+        });
+      }
+      if (savedId) {
+        await this.prisma.document
+          .delete({ where: { id: savedId } })
+          .catch((cleanupError: unknown) => {
+            this.logger.error(cleanupError);
+          });
+      }
+      if (error instanceof Prisma.PrismaClientKnownRequestError) {
+        rethrowPrisma(error);
+      }
+      if (error instanceof BadRequestException) throw error;
+      this.logger.error(error);
+      throw new BadGatewayException('文件存储失败');
+    }
+  }
+
+  /** 分片合并后的文件。按路径交给 OSS，不把整个文件放进一个 Buffer。 */
+  async createFromPath(
+    user: AuthUser,
+    knowledgeId: string,
+    filePath: string,
+    originalName: string,
+    rule?: {
+      chunkMethod?: ChunkMethod;
+      chunkSeparator?: string;
+      chunkSize?: number;
+    },
+  ): Promise<{ message: string; data: DocumentView }> {
+    const knowledge = await this.access.requireReadable(
+      knowledgeId,
+      user,
+      '请选择知识库',
+      '不能向该知识库添加文档',
+    );
+    const info = await stat(filePath);
+    if (info.size === 0) throw new BadRequestException('文档内容为空');
+    if (info.size > MAX_DOCUMENT_BYTES) throw new BadRequestException('文件过大');
+    const { fileName, fileType } = normalizeUploadName(originalName);
+    if (!isBinaryFileType(fileType)) await assertUtf8File(filePath);
+    const chunkRule = resolveChunkRule(fileType, rule);
+    let savedId = '';
+    let objectKey = '';
+    try {
+      const saved = await this.prisma.document.create({
+        data: {
+          knowledgeId: knowledge.id,
+          fileName,
+          fileType,
+          size: info.size,
+          content: '',
+          chunkMethod: chunkRule.chunkMethod,
+          chunkSeparator: chunkRule.chunkSeparator,
+          chunkSize: chunkRule.chunkSize,
+          vectorStatus: VectorStatus.PROCESSING,
+          ready: false,
+          progress: 0,
+        },
+        include: documentInclude,
+      });
+      savedId = saved.id;
+      objectKey = documentObjectKey(knowledge.id, saved.id, fileType);
+      await this.oss.put(objectKey, createReadStream(filePath), contentTypeOf(fileType));
       await this.prisma.document.update({
         where: { id: saved.id },
         data: { objectKey },
@@ -488,6 +572,31 @@ function decodeText(buffer: Buffer) {
   const text = decodeStoredText(buffer);
   if (!text.trim()) throw new BadRequestException('文档内容为空');
   return text;
+}
+
+/** 流式检查 UTF-8。只记有没有正文，不把整篇留在内存里。 */
+async function assertUtf8File(filePath: string) {
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  const stream = createReadStream(filePath);
+  let sawText = false;
+  let checkedBom = false;
+  try {
+    for await (const piece of stream) {
+      let bytes = Buffer.isBuffer(piece) ? piece : Buffer.from(piece);
+      if (!checkedBom) {
+        checkedBom = true;
+        if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+          bytes = bytes.subarray(3);
+        }
+      }
+      const text = decoder.decode(bytes, { stream: true });
+      if (text.trim()) sawText = true;
+    }
+    decoder.decode();
+  } catch {
+    throw new BadRequestException('文档编码需为 UTF-8');
+  }
+  if (!sawText) throw new BadRequestException('文档内容为空');
 }
 
 function decodeStoredText(buffer: Buffer) {

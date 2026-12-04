@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>知识中枢 · 智能体中心原型</title>
+    <link rel="stylesheet" href="./styles.css?v=11" />
+  </head>
+  <body>
+    <div class="app">
+      <header class="header">
+        <div class="brand">
+          <button type="button" class="nav-toggle" data-action="toggle-nav" aria-label="打开菜单">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 7h14M5 12h14M5 17h14"/></svg>
+          </button>
+          <span class="brand-mark">R</span>
+          <span class="brand-name">知识中枢</span>
+        </div>
+        <nav class="top-nav" id="topnav"></nav>
+        <div class="header-right">
+          <span class="company-name">小昊科技</span>
+          <button type="button" class="icon-btn" data-action="notice" aria-label="通知">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 16V11a6 6 0 1 1 12 0v5l1.5 2H4.5L6 16Z"/><path d="M10 19a2 2 0 0 0 4 0"/></svg>
+          </button>
+          <div class="user-entry">
+            <span class="avatar">管</span>
+            <span>管理员</span>
+          </div>
+        </div>
+      </header>
+      <div class="body">
+        <aside class="sider">
+          <div class="sider-user">
+            <span class="avatar">管</span>
+            <div>
+              <strong>管理员</strong>
+              <p>企管部</p>
+            </div>
+          </div>
+          <nav id="sidemenu"></nav>
+        </aside>
+        <div class="main">
+          <div class="tabbar" id="tabbar"></div>
+          <div class="content" id="content"></div>
+        </div>
+      </div>
+    </div>
+    <div id="nav-mask" class="nav-mask" data-action="close-nav" hidden></div>
+    <button type="button" class="fab" data-action="toggle-float" aria-label="智能体助手">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 16.5 4 20l4.2-1.6A8 8 0 1 0 6 16.5Z"/></svg>
+    </button>
+    <div id="float" class="float" hidden></div>
+    <div id="modal"></div>
+    <div id="toast" class="toast" hidden></div>
+    <script src="./app.js?v=11"></script>
+  </body>
+</html>

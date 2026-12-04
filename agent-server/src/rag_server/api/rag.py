@@ -5,7 +5,7 @@ from fastapi import APIRouter, File, Form, Query, HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
 from pymilvus.exceptions import MilvusException
 
-from rag_server.agent.kb_agent import AgentAsk
+from rag_server.agent.kb_agent import AgentAsk, scope_ids
 from rag_server.db.milvus.milvus_init import MilvusUnavailableError
 from rag_server.services.rag import ChatModelUnavailableError, rag_service
 from rag_server.utils.utils import doc_split
@@ -139,7 +139,12 @@ async def add_doc_content(
 @router.post("/agent")
 async def ask_agent(body: AgentAsk):
     try:
-        events = rag_service.agent_stream(body.kb_id, body.system_prompt, body.messages)
+        events = rag_service.agent_stream(
+            scope_ids(body.kb_id, body.kb_ids),
+            body.system_prompt,
+            body.messages,
+            body.tools,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except (MilvusUnavailableError, ChatModelUnavailableError, MilvusException) as exc:

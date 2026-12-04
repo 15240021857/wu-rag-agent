@@ -1,34 +1,63 @@
 import {
   BadGatewayException,
   BadRequestException,
+  ForbiddenException,
   Injectable,
   Logger,
   NotFoundException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { MessageRole, Prisma } from '@prisma/client';
+import {
+  AgentStatus,
+  KnowledgeVisibility,
+  MessageRole,
+  Prisma,
+} from '@prisma/client';
 import type { Response } from 'express';
 import { PrismaService } from '../../../common/prisma/prisma.service.js';
 import { rethrowPrisma } from '../../../common/utils/prisma-error.js';
 import type { AppConfig } from '../../../config/configuration.js';
 import type { AuthUser } from '../../auth/auth.types.js';
 import { KnowledgeAccessService } from '../knowledge/knowledge-access.service.js';
+import { knowledgeAccessWhere } from '../knowledge-access.js';
+import { publishedAgentVisible } from '../agent/agent-access.js';
 import {
+  ChatOptionsView,
   ChatPayloadDto,
   CitationView,
   ConversationDetailView,
   ConversationSummaryView,
 } from './dto/chat.dto.js';
 import { readSse, type IncomingCitation, type SsePiece } from './retrieve.js';
+import { publishedToolNames } from './clock-question.js';
+
+/** 智能体绑了知识库，但当前用户一个都看不见时的回答。不调用检索。 */
+const EMPTY_KB_ANSWER = '在资料中没有找到相关内容';
 
 const summaryInclude = {
+  agent: { select: { name: true } },
   knowledge: { select: { name: true } },
 } as const satisfies Prisma.ConversationInclude;
 
 const detailInclude = {
+  agent: { select: { name: true } },
   knowledge: { select: { name: true } },
   messages: { orderBy: { sort: 'asc' as const } },
 } as const satisfies Prisma.ConversationInclude;
+
+interface Turn {
+  conversationId?: string;
+  agentId: string | null;
+  /** 对话表上记下的第一个知识库。 */
+  knowledgeId: string | null;
+  /** 这一轮真正检索的全部知识库。 */
+  knowledgeIds: string[];
+  systemPrompt: string;
+  /** 已发布的工具。调试时用草稿里的工具。 */
+  tools: string[];
+  /** 编排页调试，不进入员工历史。 */
+  debug: boolean;
+}
 
 type SummaryRow = Prisma.ConversationGetPayload<{
   include: typeof summaryInclude;
@@ -41,12 +70,14 @@ interface StoredMessage {
   role: MessageRole;
   content: string;
   citations?: Prisma.InputJsonValue;
+  trace?: Prisma.InputJsonValue;
 }
 
 interface PriorMessage {
   role: MessageRole;
   content: string;
   citations: Prisma.JsonValue | null;
+  trace: Prisma.JsonValue | null;
 }
 
 @Injectable()
@@ -59,13 +90,52 @@ export class ChatService {
     private readonly config: ConfigService<AppConfig, true>,
   ) {}
 
-  async list(user: AuthUser): Promise<ConversationSummaryView[]> {
+  /** 问答页可选的已发布智能体，以及本企业默认项。 */
+  async options(user: AuthUser): Promise<ChatOptionsView> {
+    const [company, agents] = await Promise.all([
+      this.prisma.company.findUnique({
+        where: { id: user.companyId },
+        select: { defaultAgentId: true },
+      }),
+      this.prisma.agent.findMany({
+        where: {
+          companyId: user.companyId,
+          status: AgentStatus.PUBLISHED,
+          OR: [
+            { publishedVisibility: KnowledgeVisibility.PUBLIC },
+            { ownerId: user.id },
+            { publishedDeptIds: { has: user.deptId } },
+            { publishedUserIds: { has: user.id } },
+          ],
+        },
+        select: { id: true, name: true },
+        orderBy: [{ name: 'asc' }, { id: 'asc' }],
+      }),
+    ]);
+    const visible = new Set(agents.map((item) => item.id));
+    const defaultAgentId = company?.defaultAgentId ?? '';
+    return {
+      defaultAgentId: visible.has(defaultAgentId) ? defaultAgentId : '',
+      agents,
+    };
+  }
+
+  /** agentId 有值时只返回该智能体的历史；不传则是当前用户的全部对话。 */
+  async list(
+    user: AuthUser,
+    agentId?: string,
+    debug = false,
+  ): Promise<ConversationSummaryView[]> {
     const rows = await this.prisma.conversation.findMany({
-      where: { userId: user.id },
+      where: {
+        userId: user.id,
+        debug,
+        ...(agentId ? { agentId } : {}),
+      },
       include: summaryInclude,
       orderBy: [{ updatedAt: 'desc' }, { id: 'desc' }],
     });
-    return rows.map(toSummary);
+    return this.withSearchedNames(rows);
   }
 
   async findOne(user: AuthUser, id: string): Promise<ConversationDetailView> {
@@ -74,7 +144,11 @@ export class ChatService {
       include: detailInclude,
     });
     if (!row) throw new NotFoundException('对话不存在');
-    return toDetail(row);
+    const [named] = await this.withSearchedNames([row]);
+    return {
+      ...toDetail(row),
+      knowledgeName: named?.knowledgeName ?? '',
+    };
   }
 
   async remove(user: AuthUser, id: string): Promise<null> {
@@ -86,13 +160,6 @@ export class ChatService {
   }
 
   async ask(user: AuthUser, dto: ChatPayloadDto, res: Response): Promise<void> {
-    await this.requireOwned(user.id, dto.conversationId);
-    const knowledge = await this.access.requireReadable(
-      dto.knowledgeId,
-      user,
-      '请选择知识库',
-      '不能使用该知识库',
-    );
     const history = dto.messages.map((message) => ({
       role: message.role,
       content: message.content,
@@ -101,11 +168,20 @@ export class ChatService {
     if (!latest || latest.role !== MessageRole.user || !latest.content.trim()) {
       throw new BadRequestException('请输入问题');
     }
+    const turn = await this.resolveTurn(user, dto);
+    if (!turn.knowledgeIds.length && !turn.tools.includes('clock')) {
+      this.startSse(res);
+      this.writeSse(res, JSON.stringify({ text: EMPTY_KB_ANSWER }));
+      await this.finish(res, user, turn, history, EMPTY_KB_ANSWER, [], [], []);
+      this.endSse(res);
+      return;
+    }
 
     const upstream = await this.openAgent(
-      knowledge.id,
-      dto.systemPrompt,
+      turn.knowledgeIds,
+      turn.systemPrompt,
       history.slice(-6),
+      turn.tools,
     );
     this.startSse(res);
 
@@ -114,6 +190,8 @@ export class ChatService {
     let pending = '';
     let answer = '';
     let citations: CitationView[] = [];
+    let queries: string[] = [];
+    let tools: string[] = [];
     try {
       while (true) {
         const { done, value } = await reader.read();
@@ -123,15 +201,18 @@ export class ChatService {
         const forwarded = await this.forwardPieces(
           res,
           user,
-          dto,
-          knowledge.id,
+          turn,
           history,
           parsed.pieces,
           answer,
           citations,
+          queries,
+          tools,
         );
         answer = forwarded.answer;
         citations = forwarded.citations;
+        queries = forwarded.queries;
+        tools = forwarded.tools;
         if (forwarded.finished) return;
         if (done) break;
       }
@@ -145,20 +226,126 @@ export class ChatService {
     }
   }
 
-  private async requireOwned(userId: string, conversationId?: string) {
-    if (!conversationId) return;
-    const existing = await this.prisma.conversation.findFirst({
-      where: { id: conversationId, userId },
+  /**
+   * 新对话用请求里的智能体。已有对话只用创建时记下的智能体，请求里的 agentId 忽略。
+   * 旧对话没有智能体时，继续用当时保存的知识库和提示词。
+   */
+  private async resolveTurn(user: AuthUser, dto: ChatPayloadDto): Promise<Turn> {
+    if (dto.debug) return this.debugTurn(user, dto);
+    if (dto.conversationId) {
+      const existing = await this.prisma.conversation.findFirst({
+        where: { id: dto.conversationId, userId: user.id },
+        select: {
+          id: true,
+          agentId: true,
+          knowledgeId: true,
+          systemPrompt: true,
+          debug: true,
+        },
+      });
+      if (!existing) throw new NotFoundException('对话不存在');
+      if (existing.debug) throw new BadRequestException('调试对话请在编排页继续');
+      if (!existing.agentId) {
+        if (!existing.knowledgeId) throw new BadRequestException('请选择知识库');
+        await this.access.requireReadable(
+          existing.knowledgeId,
+          user,
+          '请选择知识库',
+          '不能使用该知识库',
+        );
+        return {
+          conversationId: existing.id,
+          agentId: null,
+          knowledgeId: existing.knowledgeId,
+          knowledgeIds: [existing.knowledgeId],
+          systemPrompt: existing.systemPrompt,
+          tools: ['search_kb'],
+          debug: false,
+        };
+      }
+      const live = await this.liveAgent(user, existing.agentId);
+      return { conversationId: existing.id, ...live };
+    }
+    if (!dto.agentId) throw new BadRequestException('请选择智能体');
+    return this.liveAgent(user, dto.agentId);
+  }
+
+  /** 调试使用已保存的草稿，不要求已发布。记录单独保存，不进员工历史。 */
+  private async debugTurn(user: AuthUser, dto: ChatPayloadDto): Promise<Turn> {
+    let agentId = dto.agentId;
+    let conversationId = dto.conversationId;
+    if (conversationId) {
+      const existing = await this.prisma.conversation.findFirst({
+        where: { id: conversationId, userId: user.id, debug: true },
+        select: { id: true, agentId: true },
+      });
+      if (!existing?.agentId) throw new NotFoundException('调试对话不存在');
+      agentId = existing.agentId;
+      conversationId = existing.id;
+    }
+    if (!agentId) throw new BadRequestException('请先保存智能体');
+    const agent = await this.prisma.agent.findFirst({
+      where: { id: agentId, companyId: user.companyId },
+    });
+    if (!agent) throw new NotFoundException('智能体不存在');
+    const knowledgeIds = await this.readableKnowledgeIds(user, agent.kbIds);
+    return {
+      conversationId,
+      agentId: agent.id,
+      knowledgeId: knowledgeIds[0] ?? null,
+      knowledgeIds,
+      systemPrompt: agent.prompt,
+      tools: publishedToolNames(agent.tools),
+      debug: true,
+    };
+  }
+
+  /** 读取已发布配置。知识库是用户能看见的全部，看不见则本轮不检索。 */
+  private async liveAgent(
+    user: AuthUser,
+    agentId: string,
+  ): Promise<Omit<Turn, 'conversationId'>> {
+    const agent = await this.prisma.agent.findFirst({
+      where: { id: agentId, companyId: user.companyId },
+    });
+    if (!agent) throw new NotFoundException('智能体不存在');
+    if (agent.status !== AgentStatus.PUBLISHED) {
+      throw new BadRequestException('该智能体已停用');
+    }
+    if (!publishedAgentVisible(agent, user)) {
+      throw new ForbiddenException('不能使用该智能体');
+    }
+    const knowledgeIds = await this.readableKnowledgeIds(
+      user,
+      agent.publishedKbIds,
+    );
+    return {
+      agentId: agent.id,
+      knowledgeId: knowledgeIds[0] ?? null,
+      knowledgeIds,
+      systemPrompt: agent.publishedPrompt ?? '',
+      tools: publishedToolNames(agent.publishedTools),
+      debug: false,
+    };
+  }
+
+  /** 按智能体里的顺序，留下当前用户能看的每一个知识库。 */
+  private async readableKnowledgeIds(user: AuthUser, kbIds: string[]) {
+    if (!kbIds.length) return [];
+    const rows = await this.prisma.knowledge.findMany({
+      where: { AND: [{ id: { in: kbIds } }, knowledgeAccessWhere(user)] },
       select: { id: true },
     });
-    if (!existing) throw new NotFoundException('对话不存在');
+    const allowed = new Set(rows.map((item) => item.id));
+    return kbIds.filter((id) => allowed.has(id));
   }
 
   // 把近几轮对话交给知识库 Agent。完整记录仍写在 chat_messages，这里最多带 6 条。
   private async openAgent(
-    kbId: string,
+    kbIds: string[],
     systemPrompt: string,
     messages: StoredMessage[],
+    tools: string[],
   ): Promise<ReadableStream<Uint8Array>> {
     const base = this.config
       .get('ragBaseUrl', { infer: true })
@@ -169,8 +356,9 @@ export class ChatService {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          kb_id: kbId,
+          kb_ids: kbIds,
           system_prompt: systemPrompt,
+          tools,
           messages: messages.map((item) => ({
             role: item.role,
             content: item.content,
@@ -198,15 +386,18 @@ export class ChatService {
   private async forwardPieces(
     res: Response,
     user: AuthUser,
-    dto: ChatPayloadDto,
-    knowledgeId: string,
+    turn: Turn,
     history: StoredMessage[],
     pieces: SsePiece[],
     answer: string,
     citations: CitationView[],
+    queries: string[],
+    tools: string[],
   ) {
     let next = answer;
     let named = citations;
+    let asked = queries;
+    let used = tools;
     for (const piece of pieces) {
       if (piece.kind === 'text') {
         next += piece.text;
@@ -214,13 +405,25 @@ export class ChatService {
         continue;
       }
       if (piece.kind === 'citations') {
-        named = await this.nameCitations(knowledgeId, piece.citations);
+        named = turn.knowledgeIds.length
+          ? await this.nameCitations(turn.knowledgeIds, piece.citations)
+          : [];
         if (named.length) {
           this.writeSse(res, JSON.stringify({ citations: named }));
         }
         continue;
       }
       if (piece.kind === 'step') {
+        if (piece.status === 'start' && piece.query && !asked.includes(piece.query)) {
+          asked = [...asked, piece.query];
+        }
+        if (
+          piece.status === 'start' &&
+          piece.name === 'clock' &&
+          !used.includes('clock')
+        ) {
+          used = [...used, 'clock'];
+        }
         this.writeSse(
           res,
           JSON.stringify({
@@ -235,16 +438,16 @@ export class ChatService {
       }
       if (piece.kind === 'error') {
         this.writeSse(res, JSON.stringify({ error: piece.message }));
-        return { answer: next, citations: named, finished: true };
+        return { answer: next, citations: named, queries: asked, tools: used, finished: true };
       }
-      await this.finish(res, user, dto, knowledgeId, history, next, named);
-      return { answer: next, citations: named, finished: true };
+      await this.finish(res, user, turn, history, next, named, asked, used);
+      return { answer: next, citations: named, queries: asked, tools: used, finished: true };
     }
-    return { answer: next, citations: named, finished: false };
+    return { answer: next, citations: named, queries: asked, tools: used, finished: false };
   }
 
   private async nameCitations(
-    knowledgeId: string,
+    knowledgeIds: string[],
     items: IncomingCitation[],
   ): Promise<CitationView[]> {
     const ids = [
@@ -252,7 +455,7 @@ export class ChatService {
     ];
     const docs = ids.length
       ? await this.prisma.document.findMany({
-          where: { knowledgeId, id: { in: ids } },
+          where: { knowledgeId: { in: knowledgeIds }, id: { in: ids } },
           select: { id: true, fileName: true },
         })
       : [];
@@ -269,19 +472,23 @@ export class ChatService {
   private async finish(
     res: Response,
     user: AuthUser,
-    dto: ChatPayloadDto,
-    knowledgeId: string,
+    turn: Turn,
     history: StoredMessage[],
     answer: string,
     citations: CitationView[],
+    queries: string[],
+    tools: string[],
   ) {
     try {
-      const id = await this.persist(user.id, dto, knowledgeId, [
+      const id = await this.persist(user.id, turn, [
         ...history,
         {
           role: MessageRole.assistant,
           content: answer,
           ...(citations.length ? { citations: toCitationJson(citations) } : {}),
+          ...(queries.length || tools.length
+            ? { trace: { queries, ...(tools.length ? { tools } : {}) } }
+            : {}),
         },
       ]);
       this.writeSse(res, JSON.stringify({ conversationId: id }));
@@ -294,25 +501,25 @@ export class ChatService {
 
   private async persist(
     userId: string,
-    dto: ChatPayloadDto,
-    knowledgeId: string,
+    turn: Turn,
     history: StoredMessage[],
   ): Promise<string> {
-    const previous = dto.conversationId
+    const previous = turn.conversationId
       ? await this.prisma.chatMessage.findMany({
-          where: { conversationId: dto.conversationId },
+          where: { conversationId: turn.conversationId },
           orderBy: { sort: 'asc' },
-          select: { role: true, content: true, citations: true },
+          select: { role: true, content: true, citations: true, trace: true },
         })
       : [];
     const rows = toMessageRows(history, previous);
     try {
-      if (dto.conversationId) {
+      if (turn.conversationId) {
         const saved = await this.prisma.conversation.update({
-          where: { id: dto.conversationId },
+          where: { id: turn.conversationId },
           data: {
-            knowledgeId,
-            systemPrompt: dto.systemPrompt,
+            knowledgeId: turn.knowledgeId,
+            knowledgeIds: turn.knowledgeIds,
+            systemPrompt: turn.systemPrompt,
             messages: {
               deleteMany: {},
               create: rows,
@@ -325,9 +532,12 @@ export class ChatService {
       const saved = await this.prisma.conversation.create({
         data: {
           userId,
-          knowledgeId,
+          agentId: turn.agentId,
+          knowledgeId: turn.knowledgeId,
+          knowledgeIds: turn.knowledgeIds,
           title: conversationTitle(history),
-          systemPrompt: dto.systemPrompt,
+          systemPrompt: turn.systemPrompt,
+          debug: turn.debug,
           messages: { create: rows },
         },
         select: { id: true },
@@ -336,6 +546,25 @@ export class ChatService {
     } catch (error) {
       rethrowPrisma(error);
     }
+  }
+
+  private async withSearchedNames<T extends SummaryRow>(rows: T[]) {
+    const ids = [...new Set(rows.flatMap((row) => searchedIds(row)))];
+    const found = ids.length
+      ? ((await this.prisma.knowledge.findMany({
+          where: { id: { in: ids } },
+          select: { id: true, name: true },
+        })) ?? [])
+      : [];
+    const names = new Map(found.map((item) => [item.id, item.name]));
+    return rows.map((row) => {
+      const summary = toSummary(row);
+      const label = searchedIds(row)
+        .map((id) => names.get(id))
+        .filter((name): name is string => Boolean(name))
+        .join('、');
+      return label ? { ...summary, knowledgeName: label } : summary;
+    });
   }
 
   private writeSse(res: Response, data: string) {
@@ -362,11 +591,13 @@ function toMessageRows(
 ): Prisma.ChatMessageCreateWithoutConversationInput[] {
   return history.map((message, sort) => {
     const citations = carriedCitations(previous[sort], message);
+    const trace = carriedTrace(previous[sort], message);
     return {
       role: message.role,
       content: message.content,
       sort,
       ...(citations ? { citations } : {}),
+      ...(trace ? { trace } : {}),
     };
   });
 }
@@ -383,6 +614,23 @@ function carriedCitations(
   return prior.citations;
 }
 
+/** 新回答带上本轮问句。更早的回答按原文对上，把已经存过的问句留住。 */
+function carriedTrace(
+  prior: PriorMessage | undefined,
+  message: StoredMessage,
+): Prisma.InputJsonValue | undefined {
+  if (message.trace !== undefined) return message.trace;
+  if (!prior || prior.role !== message.role || prior.content !== message.content) {
+    return undefined;
+  }
+  const trace = readTrace(prior.trace);
+  if (!trace) return undefined;
+  return {
+    queries: trace.queries,
+    ...(trace.tools?.length ? { tools: trace.tools } : {}),
+  };
+}
+
 function toCitationJson(citations: CitationView[]): Prisma.InputJsonValue {
   return citations.map((item) => ({
     documentId: item.documentId,
@@ -393,12 +641,19 @@ function toCitationJson(citations: CitationView[]): Prisma.InputJsonValue {
   }));
 }
 
+function searchedIds(row: { knowledgeId: string | null; knowledgeIds?: string[] }) {
+  if (row.knowledgeIds?.length) return row.knowledgeIds;
+  return row.knowledgeId ? [row.knowledgeId] : [];
+}
+
 function toSummaryFields(row: SummaryRow) {
   return {
     id: row.id,
     title: row.title,
-    knowledgeId: row.knowledgeId,
-    knowledgeName: row.knowledge.name,
+    agentId: row.agentId ?? '',
+    agentName: row.agent?.name ?? '',
+    knowledgeId: row.knowledgeId ?? '',
+    knowledgeName: row.knowledge?.name ?? '',
     updatedAt: row.updatedAt.toISOString(),
   };
 }
@@ -414,10 +669,12 @@ function toDetail(row: DetailRow): ConversationDetailView {
     systemPrompt: row.systemPrompt,
     messages: row.messages.map((message) => {
       const citations = readCitations(message.citations);
+      const trace = readTrace(message.trace);
       return {
         role: message.role,
         content: message.content,
         ...(citations ? { citations } : {}),
+        ...(trace ? { trace } : {}),
       };
     }),
   };
@@ -451,6 +708,24 @@ function readCitations(
     });
   }
   return citations.length ? citations : undefined;
+}
+
+function readTrace(
+  value: Prisma.JsonValue | null,
+): { queries: string[]; tools?: string[] } | undefined {
+  if (!isRecord(value)) return undefined;
+  const queries = Array.isArray(value.queries)
+    ? value.queries.filter(
+        (item): item is string => typeof item === 'string' && item.trim().length > 0,
+      )
+    : [];
+  const tools = Array.isArray(value.tools)
+    ? value.tools.filter(
+        (item): item is string => item === 'search_kb' || item === 'clock',
+      )
+    : [];
+  if (!queries.length && !tools.length) return undefined;
+  return tools.length ? { queries, tools } : { queries };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

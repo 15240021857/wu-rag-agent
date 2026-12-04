@@ -8,6 +8,7 @@ import json
 import re
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from typing import Literal
 
 from langchain.agents import AgentState, create_agent
@@ -42,16 +43,20 @@ DEFAULT_SYSTEM_PROMPT = """
 - 只回答用户提问的这个归属者的文件内容，不要透露不属于这个归属者的内容。注意其他归属者的隐私。"""
 # 拼在自定义提示词后面，约束模型何时检索、问句怎么写、编号怎么标。
 AGENT_RULE = (
-    "需要依据知识库回答时，调用 search_kb。"
+    "已挂上的工具由你选择。有专门工具能直接回答时调用那个工具，不要改去检索。"
+    "search_kb 只在答案写在文档里时调用。"
     "query 必须是不依赖对话上下文也能检索的完整问句。"
     "问候和闲聊直接回答，不要检索。"
     "同一轮最多检索 2 次。达到上限后根据已有资料回答，资料没有就说明资料中没有相关内容。"
     "引用编号必须使用工具返回的资料编号，格式如 [1]，不要编造编号。"
 )
-# 事实问题没检索就作答时，用这句话再推一轮，要求先查库。
-RETRY_HINT = "请先调用 search_kb，把当前问题改写成可单独检索的完整问句后再回答。不要在未检索时回答事实问题。"
+# 事实问题没检索时不再强制补一句「请先调用 search_kb」。用不用工具由模型按说明决定。
 SEARCH_LIMIT_TEXT = "已达检索上限，请根据已有资料回答；若资料不足，直接说明资料中没有相关内容。"
+# 勾选了当前时间才拼进系统提示。制度里的生效时间、截止时间仍走检索。
+CLOCK_RULE = "用户问当前日期或钟点时调用 clock，不要调用 search_kb。clock 只回答现在的时间。"
 EMPTY_MATERIAL = "（没有检索到资料）"
+# 北京时间。不依赖系统时区，也不要求 Milvus 或模型自己报时。
+BEIJING = timezone(timedelta(hours=8))
 
 # 很短的问候、道谢。这类句子直接回答，不查库。
 _SMALL_TALK = re.compile(
@@ -61,8 +66,8 @@ _SMALL_TALK = re.compile(
 
 # 命中列表。字段由 rag.search 决定，这里原样交给 format_sources。
 Hits = list
-# 查库函数：(问句, 知识库 id) -> 命中列表。由 services 注入，Agent 不直接连 Milvus。
-SearchHits = Callable[[str, str], Hits]
+# 查库函数：(问句, 知识库 id 列表) -> 命中列表。由 services 注入，Agent 不直接连 Milvus。
+SearchHits = Callable[[str, list[str]], Hits]
 
 
 # ---------------------------------------------------------------------------
@@ -79,11 +84,17 @@ class AgentMessage(BaseModel):
 
 
 class AgentAsk(BaseModel):
-    """一次提问。kb_id 指定查哪个库，messages 最后一条必须是用户问题。"""
+    """一次提问。kb_ids 是这次允许检索的知识库，messages 最后一条必须是用户问题。
 
-    kb_id: str
+    tools 是编排里已发布的工具名。没传时只挂检索，和旧调用保持一致。
+    只传 kb_id 时当成只有一个库。
+    """
+
+    kb_id: str = ""
+    kb_ids: list[str] = Field(default_factory=list)
     system_prompt: str = ""
     messages: list[AgentMessage]
+    tools: list[Literal["search_kb", "clock"]] = Field(default_factory=lambda: ["search_kb"])
 
 
 # ---------------------------------------------------------------------------
@@ -100,11 +111,10 @@ Citation = dict[str, str | int | float]
 class AskContext:
     """一次提问带进来的依赖。中途不变，模型看不到。
 
-    kb_id 限定只查这一个知识库。search 是外部传入的查库函数。
-    以后的用户、部门也加在这里。
+    kb_ids 是这次允许检索的知识库。search 是外部传入的查库函数。
     """
 
-    kb_id: str
+    kb_ids: list[str]
     search: SearchHits
 
 
@@ -179,14 +189,14 @@ def merge_hits(hits: object, citations: list[Citation]) -> tuple[str, list[Citat
 def run_search(
     query: str,
     search: SearchHits,
-    kb_id: str,
+    kb_ids: list[str],
     count: int,
     citations: list[Citation],
     on_start: Callable[[str], None] | None = None,
 ) -> SearchResult:
     """执行一次检索。空问句和已达上限不查库。
 
-    入参 query：模型改写后的问句。search、kb_id 来自这次 context。
+    入参 query：模型改写后的问句。search、kb_ids 来自这次 context。
     count、citations 来自当前 state。on_start 在真正查库前调用，用来通知前端。
     返回：资料文本、新的次数和引用。没查到时文本是空资料说明，次数仍加 1。
     """
@@ -203,23 +213,23 @@ def run_search(
         return SearchResult(SEARCH_LIMIT_TEXT, count, list(citations), False, "")
     if on_start is not None:
         on_start(text)
-    context, merged = merge_hits(search(text, kb_id), citations)
+    context, merged = merge_hits(search(text, kb_ids), citations)
     return SearchResult(context or EMPTY_MATERIAL, count + 1, merged, True, text)
 
 
 @tool
 def search_kb(query: str, runtime: ToolRuntime[AskContext, AskState]) -> Command:
-    """当问题需要知识库资料才能回答时调用。问候和闲聊不要调用。query 是不依赖上文也能检索的完整问句。"""
+    """答案在企业文档里才调用。当前时间、问候不要调用。query 是不依赖上文也能检索的完整问句。"""
     ctx = runtime.context
     count = int(runtime.state.get("search_count") or 0)
-    citations = list(runtime.state.get("citations") or [])
+    citations = list[Citation](runtime.state.get("citations") or [])
 
     def on_start(text: str) -> None:
         runtime.stream_writer(
             {"step": {"name": "retrieve", "status": "start", "query": text}}
         )
 
-    result = run_search(query, ctx.search, ctx.kb_id, count, citations, on_start)
+    result = run_search(query, ctx.search, ctx.kb_ids, count, citations, on_start)
     # 只把资料文本交回模型。次数和引用写进 state，进度用 stream_writer 推给外层。
     update: dict[str, object] = {
         "messages": [
@@ -237,6 +247,29 @@ def search_kb(query: str, runtime: ToolRuntime[AskContext, AskState]) -> Command
         update["search_count"] = result.count
         update["citations"] = result.citations
     return Command(update=update)
+
+
+@tool
+def clock(runtime: ToolRuntime[AskContext, AskState]) -> str:
+    """用户要现在的日期或钟点才调用。制度里的生效时间、截止时间不要调用。"""
+    runtime.stream_writer({"clock_used": True, "step": {"name": "clock", "status": "start"}})
+    runtime.stream_writer({"step": {"name": "clock", "status": "end"}})
+    return current_time_text()
+
+
+def current_time_text(now: datetime | None = None) -> str:
+    """格式化北京时间。不传 now 时取当前时刻，测试可以传入固定时间。"""
+    moment = now.astimezone(BEIJING) if now else datetime.now(BEIJING)
+    week = "一二三四五六日"[moment.weekday()]
+    return moment.strftime(f"%Y-%m-%d %H:%M:%S 星期{week}（北京时间）")
+
+
+def normalize_tools(tools: list[str] | None) -> list[str]:
+    """只保留已实现的工具。空列表或没传时仍只检索，避免旧请求失去查库能力。"""
+    if not tools:
+        return ["search_kb"]
+    chosen = [name for name in ("search_kb", "clock") if name in tools]
+    return chosen or ["search_kb"]
 
 
 # ---------------------------------------------------------------------------
@@ -268,10 +301,16 @@ def to_langchain_messages(messages: list[AgentMessage]) -> list[HumanMessage | A
     return converted
 
 
-def build_system_prompt(system_prompt: str) -> str:
-    """自定义提示词为空时用默认人设，末尾一律拼上检索和引用规则。"""
+def build_system_prompt(system_prompt: str, tools: list[str] | None = None) -> str:
+    """自定义提示词为空时用默认人设，末尾一律拼上检索和引用规则。
+
+    入参 tools：本轮已启用的工具。包含 clock 时才告诉模型可以查当前时间。
+    """
     custom = system_prompt.strip() or DEFAULT_SYSTEM_PROMPT
-    return f"{custom}\n{AGENT_RULE}"
+    rules = AGENT_RULE
+    if tools and "clock" in tools:
+        rules = f"{rules}\n{CLOCK_RULE}"
+    return f"{custom}\n{rules}"
 
 
 # ---------------------------------------------------------------------------
@@ -291,53 +330,71 @@ class _RunBox:
         # 从自定义事件里记下的次数和引用。重试时作为下一次 astream 的 state 输入。
         self.search_count = 0
         self.citations: list[Citation] = []
+        # 本轮已经调用 clock。有了真实时间后，不再逼模型去检索。
+        self.clock_used = False
+        # 已经补过一次「请调用 clock」，避免来回推。
+        self.clock_nudged = False
+
+
+def _enabled_tools(names: list[str]) -> list:
+    """按编排勾选挂上工具。只勾当前时间时不挂检索。"""
+    mounted = []
+    if "search_kb" in names:
+        mounted.append(search_kb)
+    if "clock" in names:
+        mounted.append(clock)
+    return mounted or [search_kb]
+
+
+def scope_ids(kb_id: str, kb_ids: list[str]) -> list[str]:
+    """请求里的知识库列表。只传了旧的单个 id 时，收成一项。"""
+    chosen = [item.strip() for item in kb_ids if item.strip()]
+    if chosen:
+        return chosen
+    single = kb_id.strip()
+    return [single] if single else []
 
 
 def stream_kb_agent(
     model,
     search: SearchHits,
-    kb_id: str,
+    kb_ids: list[str],
     system_prompt: str,
     messages: list[AgentMessage],
+    tools: list[str] | None = None,
 ) -> AsyncIterator[str]:
     """跑知识库 Agent，并把步骤、引用和回答整理成 SSE。
 
-    入参 model：对话模型。search：查库函数。kb_id、system_prompt、messages 来自 AgentAsk。
+    入参 model：对话模型。search：查库函数。kb_ids、system_prompt、messages 来自 AgentAsk。
+    tools：这一轮已启用的工具，全部挂上，由模型选择。
     返回：异步生成器，每一项是一行 `data: ...` 的 SSE 文本。最后一条消息不是用户问题时抛 ValueError。
     """
     history = to_langchain_messages(messages)
     if not history or not isinstance(history[-1], HumanMessage):
         raise ValueError("请输入问题")
-    question = str(history[-1].content)
-    ctx = AskContext(kb_id=kb_id, search=search)
+    enabled = normalize_tools(tools)
+    ctx = AskContext(kb_ids=kb_ids, search=search)
     agent = create_agent(
         model,
-        tools=[search_kb],
-        system_prompt=build_system_prompt(system_prompt),
+        tools=_enabled_tools(enabled),
+        system_prompt=build_system_prompt(system_prompt, enabled),
         context_schema=AskContext,
         state_schema=AskState,
     )
-    return _stream_turns(agent, ctx, history, question)
+    return _stream_turns(agent, ctx, history)
 
 
-async def _stream_turns(agent, ctx: AskContext, history: list, question: str) -> AsyncIterator[str]:
-    """跑一轮；事实问题没检索就丢掉草稿再推一次。结束时补发未放出的文本和 [DONE]。
+async def _stream_turns(agent, ctx: AskContext, history: list) -> AsyncIterator[str]:
+    """跑一轮。模型选了哪个工具就执行哪个，不再按问句强制检索或看时间。
 
-    入参 agent：已挂上 search_kb 的 LangChain Agent。ctx：这次请求的查库依赖。
-    history：整理后的对话。question：用户最后一句，用来判断是不是闲聊。
+    入参 agent：已挂上本轮工具的 LangChain Agent。ctx：这次请求的查库依赖。
+    history：整理后的对话。
     返回：SSE 文本。Milvus 不可用或其它异常时改为一条 error 事件，不再向外抛。
     """
     box = _RunBox()
     try:
         async for event in _iter_run(agent, ctx, history, box):
             yield event
-        # 事实问题一次都没检索就回答时，丢掉这段草稿，要求先检索再答一次。
-        if box.search_count == 0 and not is_small_talk(question):
-            box.pending.clear()
-            box.released = False
-            nudged = [*history, HumanMessage(RETRY_HINT)]
-            async for event in _iter_run(agent, ctx, nudged, box):
-                yield event
         if not box.released:
             for text in box.pending:
                 yield _sse({"text": text})
@@ -353,7 +410,7 @@ async def _stream_turns(agent, ctx: AskContext, history: list, question: str) ->
 async def _iter_run(agent, ctx: AskContext, history: list, box: _RunBox) -> AsyncIterator[str]:
     """消费一轮 astream，转成前端能用的 step、citations、text 事件。
 
-    入参 history：这一轮交给模型的消息，重试时会多一条 RETRY_HINT。
+    入参 history：这一轮交给模型的消息。
     返回：SSE 文本。检索开始前的回答先放进 box.pending，真正查库后再补发出去。
     stream_writer 只出现在 custom 流里，不会进 astream_events。
     """
@@ -374,8 +431,8 @@ async def _iter_run(agent, ctx: AskContext, history: list, box: _RunBox) -> Asyn
         text = _message_text(data)
         if not text:
             continue
-        # 还没检索时先攒着。若最后确定是闲聊，再一次性发出；若中途检索了，先把攒下的话补发出去。
-        if box.search_count == 0:
+        # 还没检索、也还没查到当前时间时先攒着。闲聊或工具完成后再发出。
+        if box.search_count == 0 and not box.clock_used:
             box.pending.append(text)
             continue
         if not box.released:
@@ -401,6 +458,8 @@ def _custom_events(data: object, box: _RunBox) -> list[str]:
         return []
     if "search_count" in data:
         box.search_count = int(data["search_count"])
+    if data.get("clock_used"):
+        box.clock_used = True
     events: list[str] = []
     citations = data.get("citations")
     if citations:

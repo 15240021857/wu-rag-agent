@@ -63,6 +63,15 @@ enum MessageRole {
   @@map("message_role")
 }
 
+/// 草稿还不能被员工使用。已发布可以问答。已停用保留配置，但不能再提问。
+enum AgentStatus {
+  DRAFT
+  PUBLISHED
+  DISABLED
+
+  @@map("agent_status")
+}
+
 model Company {
   id        String    @id @default(cuid())
   name      String
@@ -80,6 +89,10 @@ model Company {
 
   depts Dept[]
   users User[]
+  agents Agent[] @relation("CompanyAgents")
+  /// 本企业新对话默认使用的已发布智能体。停用或删除时清空。
+  defaultAgentId String? @unique @map("default_agent_id")
+  defaultAgent   Agent?  @relation("CompanyDefaultAgent", fields: [defaultAgentId], references: [id], onDelete: SetNull)
 
   @@map("companies")
 }
@@ -127,6 +140,7 @@ model User {
   ownedKnowledges Knowledge[]     @relation("KnowledgeOwner")
   knowledgeUsers  KnowledgeUser[]
   conversations   Conversation[]
+  agents          Agent[]
 
   @@map("users")
 }
@@ -263,19 +277,65 @@ model DocumentChunk {
 }
 
 model Conversation {
-  id           String    @id @default(cuid())
-  title        String    @default("")
-  knowledgeId  String    @map("knowledge_id")
-  knowledge    Knowledge @relation(fields: [knowledgeId], references: [id], onDelete: Cascade)
-  userId       String    @map("user_id")
+  id           String     @id @default(cuid())
+  title        String     @default("")
+  /// 创建时选定的智能体，之后不能改绑。旧对话可以为空，继续用当时存下的知识库。
+  agentId      String?    @map("agent_id")
+  agent        Agent?     @relation(fields: [agentId], references: [id], onDelete: SetNull)
+  /// 这一轮参与检索的知识库里的第一个。列表展示用，真正检索看智能体上全部有权限的库。
+  knowledgeId  String?    @map("knowledge_id")
+  knowledge    Knowledge? @relation(fields: [knowledgeId], references: [id], onDelete: Cascade)
+  /// 这一轮实际检索的知识库，顺序与智能体上的一致。旧对话为空时仍显示 knowledgeId 那一个。
+  knowledgeIds String[]   @default([]) @map("knowledge_ids")
+  userId       String     @map("user_id")
   user         User      @relation(fields: [userId], references: [id])
   systemPrompt String    @default("") @map("system_prompt") @db.Text
+  /// 编排页调试。不出现在员工的问答历史里。
+  debug        Boolean   @default(false)
   createdAt    DateTime  @default(now()) @map("created_at")
   updatedAt    DateTime  @updatedAt @map("updated_at")
 
   messages ChatMessage[]
 
   @@map("conversations")
+}
+
+/// 一个企业里的智能体。草稿字段随时可改；发布时把草稿抄到 published* 上，员工问答只读已发布快照。
+model Agent {
+  id          String      @id @default(cuid())
+  companyId   String      @map("company_id")
+  company     Company     @relation("CompanyAgents", fields: [companyId], references: [id])
+  ownerId     String      @map("owner_id")
+  owner       User        @relation(fields: [ownerId], references: [id])
+  name        String
+  description String      @default("")
+  status      AgentStatus @default(DRAFT)
+  /// 已发布或已停用后，草稿和线上快照不一致时为 true。
+  dirty       Boolean     @default(false)
+
+  visibility KnowledgeVisibility @default(PUBLIC)
+  prompt     String              @default("") @db.Text
+  kbIds      String[]            @default([]) @map("kb_ids")
+  tools      String[]            @default([])
+  /// 草稿的可见部门和用户白名单。本企业公开时可以为空。
+  deptIds    String[]            @default([]) @map("dept_ids")
+  userIds    String[]            @default([]) @map("user_ids")
+
+  publishedVisibility KnowledgeVisibility? @map("published_visibility")
+  publishedPrompt     String?              @map("published_prompt") @db.Text
+  publishedKbIds      String[]             @default([]) @map("published_kb_ids")
+  publishedTools      String[]             @default([]) @map("published_tools")
+  publishedDeptIds    String[]             @default([]) @map("published_dept_ids")
+  publishedUserIds    String[]             @default([]) @map("published_user_ids")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  defaultFor Company? @relation("CompanyDefaultAgent")
+  conversations Conversation[]
+
+  @@index([companyId, updatedAt])
+  @@map("agents")
 }
 
 model ChatMessage {
@@ -285,6 +345,8 @@ model ChatMessage {
   role           MessageRole
   content        String       @db.Text
   citations      Json?
+  /// 本轮检索问句，形如 { "queries": ["..."] }。旧消息为空。
+  trace          Json?
   sort           Int
   createdAt      DateTime     @default(now()) @map("created_at")
 

@@ -1,5 +1,5 @@
 import { ConfigService } from '@nestjs/config';
-import { DataScope, MessageRole } from '@prisma/client';
+import { AgentStatus, DataScope, KnowledgeVisibility, MessageRole } from '@prisma/client';
 import type { Response } from 'express';
 import type { AppConfig } from '../../../config/configuration.js';
 import type { PrismaService } from '../../../common/prisma/prisma.service.js';
@@ -43,6 +43,16 @@ describe('ChatService', () => {
       document: {
         findMany: vi.fn().mockResolvedValue([]),
       },
+      agent: {
+        findFirst: vi.fn(),
+        findMany: vi.fn(),
+      },
+      knowledge: {
+        findMany: vi.fn(),
+      },
+      company: {
+        findUnique: vi.fn(),
+      },
     };
     const access = { requireReadable: vi.fn() };
     const config = {
@@ -56,14 +66,35 @@ describe('ChatService', () => {
     return { prisma, access, service };
   }
 
+  function usePublishedAgent(
+    prisma: ReturnType<typeof setup>['prisma'],
+    prompt: string,
+    tools?: string[],
+  ) {
+    prisma.agent.findFirst.mockResolvedValue({
+      id: 'a1',
+      companyId: 'c1',
+      ownerId: 'u1',
+      status: AgentStatus.PUBLISHED,
+      publishedVisibility: KnowledgeVisibility.PUBLIC,
+      publishedPrompt: prompt,
+      publishedKbIds: ['kb1'],
+      publishedTools: tools,
+      publishedDeptIds: [],
+      publishedUserIds: [],
+    });
+    prisma.knowledge.findMany.mockResolvedValue([{ id: 'kb1' }]);
+  }
+
   it('forwards text and stores the answer after the stream finishes', async () => {
-    const { prisma, access, service } = setup();
-    access.requireReadable.mockResolvedValue({ id: 'kb1', name: '手册' });
+    const { prisma, service } = setup();
+    usePublishedAgent(prisma, '只根据资料回答');
     prisma.conversation.create.mockResolvedValue({ id: 'conv1' });
     fetchMock.mockImplementation(async (_url: string, init: RequestInit) => {
       const body = JSON.parse(String(init.body));
-      expect(body.kb_id).toBe('kb1');
+      expect(body.kb_ids).toEqual(['kb1']);
       expect(body.system_prompt).toBe('只根据资料回答');
+      expect(body.tools).toEqual(['search_kb']);
       expect(body.messages).toEqual([
         { role: MessageRole.user, content: '知识库怎么回答' },
       ]);
@@ -78,8 +109,7 @@ describe('ChatService', () => {
     await service.ask(
       user,
       {
-        knowledgeId: 'kb1',
-        systemPrompt: '只根据资料回答',
+        agentId: 'a1',
         messages: [{ role: MessageRole.user, content: '知识库怎么回答' }],
       },
       res,
@@ -102,6 +132,9 @@ describe('ChatService', () => {
       expect.objectContaining({
         data: expect.objectContaining({
           title: '知识库怎么回答',
+          agentId: 'a1',
+          knowledgeId: 'kb1',
+          systemPrompt: '只根据资料回答',
           messages: {
             create: [
               { role: MessageRole.user, content: '知识库怎么回答', sort: 0 },
@@ -115,7 +148,12 @@ describe('ChatService', () => {
 
   it('replaces an owned conversation without reading previous messages', async () => {
     const { prisma, access, service } = setup();
-    prisma.conversation.findFirst.mockResolvedValue({ id: 'conv1' });
+    prisma.conversation.findFirst.mockResolvedValue({
+      id: 'conv1',
+      agentId: null,
+      knowledgeId: 'kb1',
+      systemPrompt: '',
+    });
     access.requireReadable.mockResolvedValue({ id: 'kb1', name: '手册' });
     prisma.conversation.update.mockResolvedValue({ id: 'conv1' });
     fetchMock.mockResolvedValue(
@@ -127,8 +165,6 @@ describe('ChatService', () => {
       user,
       {
         conversationId: 'conv1',
-        knowledgeId: 'kb1',
-        systemPrompt: '',
         messages: [
           { role: MessageRole.user, content: '第一问' },
           { role: MessageRole.assistant, content: '旧回答' },
@@ -140,7 +176,13 @@ describe('ChatService', () => {
 
     expect(prisma.conversation.findFirst).toHaveBeenCalledWith({
       where: { id: 'conv1', userId: 'u1' },
-      select: { id: true },
+      select: {
+        id: true,
+        agentId: true,
+        knowledgeId: true,
+        systemPrompt: true,
+        debug: true,
+      },
     });
     expect(prisma.conversation.update).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -161,8 +203,8 @@ describe('ChatService', () => {
   });
 
   it('names citations from the knowledge documents and stores them on the answer', async () => {
-    const { prisma, access, service } = setup();
-    access.requireReadable.mockResolvedValue({ id: 'kb1', name: '手册' });
+    const { prisma, service } = setup();
+    usePublishedAgent(prisma, '');
     prisma.conversation.create.mockResolvedValue({ id: 'conv1' });
     prisma.document.findMany.mockResolvedValue([
       { id: 'doc1', fileName: '条款.pdf' },
@@ -179,8 +221,7 @@ describe('ChatService', () => {
     await service.ask(
       user,
       {
-        knowledgeId: 'kb1',
-        systemPrompt: '',
+        agentId: 'a1',
         messages: [{ role: MessageRole.user, content: '什么时候生效' }],
       },
       res,
@@ -196,7 +237,7 @@ describe('ChatService', () => {
     ];
     expect(res.chunks[0]).toBe(`data: ${JSON.stringify({ citations: named })}\n\n`);
     expect(prisma.document.findMany).toHaveBeenCalledWith({
-      where: { knowledgeId: 'kb1', id: { in: ['doc1'] } },
+      where: { knowledgeId: { in: ['kb1'] }, id: { in: ['doc1'] } },
       select: { id: true, fileName: true },
     });
     expect(prisma.conversation.create).toHaveBeenCalledWith(
@@ -219,8 +260,8 @@ describe('ChatService', () => {
   });
 
   it('keeps the rerank score when naming and storing citations', async () => {
-    const { prisma, access, service } = setup();
-    access.requireReadable.mockResolvedValue({ id: 'kb1', name: '手册' });
+    const { prisma, service } = setup();
+    usePublishedAgent(prisma, '');
     prisma.conversation.create.mockResolvedValue({ id: 'conv1' });
     prisma.document.findMany.mockResolvedValue([
       { id: 'doc1', fileName: '条款.pdf' },
@@ -237,8 +278,7 @@ describe('ChatService', () => {
     await service.ask(
       user,
       {
-        knowledgeId: 'kb1',
-        systemPrompt: '',
+        agentId: 'a1',
         messages: [{ role: MessageRole.user, content: '什么时候生效' }],
       },
       res,
@@ -295,6 +335,7 @@ describe('ChatService', () => {
               score: 0.82,
             },
           ],
+          trace: { queries: ['什么时候生效'] },
         },
         {
           role: MessageRole.assistant,
@@ -314,6 +355,7 @@ describe('ChatService', () => {
     const detail = await service.findOne(user, 'conv1');
 
     expect(detail.messages[0]?.citations?.[0]?.score).toBe(0.82);
+    expect(detail.messages[0]?.trace).toEqual({ queries: ['什么时候生效'] });
     expect(detail.messages[1]?.citations?.[0]).toEqual({
       documentId: 'doc2',
       documentName: '手册.md',
@@ -324,7 +366,12 @@ describe('ChatService', () => {
 
   it('keeps citations already stored on earlier answers', async () => {
     const { prisma, access, service } = setup();
-    prisma.conversation.findFirst.mockResolvedValue({ id: 'conv1' });
+    prisma.conversation.findFirst.mockResolvedValue({
+      id: 'conv1',
+      agentId: null,
+      knowledgeId: 'kb1',
+      systemPrompt: '',
+    });
     access.requireReadable.mockResolvedValue({ id: 'kb1', name: '手册' });
     prisma.conversation.update.mockResolvedValue({ id: 'conv1' });
     const stored = [
@@ -336,11 +383,12 @@ describe('ChatService', () => {
       },
     ];
     prisma.chatMessage.findMany.mockResolvedValue([
-      { role: MessageRole.user, content: '第一问', citations: null },
+      { role: MessageRole.user, content: '第一问', citations: null, trace: null },
       {
         role: MessageRole.assistant,
         content: '旧回答',
         citations: stored,
+        trace: { queries: ['第一问的检索'] },
       },
     ]);
     fetchMock.mockResolvedValue(
@@ -351,8 +399,6 @@ describe('ChatService', () => {
       user,
       {
         conversationId: 'conv1',
-        knowledgeId: 'kb1',
-        systemPrompt: '',
         messages: [
           { role: MessageRole.user, content: '第一问' },
           { role: MessageRole.assistant, content: '旧回答' },
@@ -374,6 +420,7 @@ describe('ChatService', () => {
                 content: '旧回答',
                 sort: 1,
                 citations: stored,
+                trace: { queries: ['第一问的检索'] },
               },
               { role: MessageRole.user, content: '再问一句', sort: 2 },
               { role: MessageRole.assistant, content: '新回答', sort: 3 },
@@ -385,8 +432,8 @@ describe('ChatService', () => {
   });
 
   it('sends only the latest six messages and forwards retrieve steps', async () => {
-    const { prisma, access, service } = setup();
-    access.requireReadable.mockResolvedValue({ id: 'kb1', name: '手册' });
+    const { prisma, service } = setup();
+    usePublishedAgent(prisma, '');
     prisma.conversation.create.mockResolvedValue({ id: 'conv1' });
     fetchMock.mockImplementation(async (_url: string, init: RequestInit) => {
       const body = JSON.parse(String(init.body));
@@ -408,7 +455,7 @@ describe('ChatService', () => {
 
     await service.ask(
       user,
-      { knowledgeId: 'kb1', systemPrompt: '', messages },
+      { agentId: 'a1', messages },
       res,
     );
 
@@ -420,7 +467,50 @@ describe('ChatService', () => {
         data: expect.objectContaining({
           messages: expect.objectContaining({
             create: expect.arrayContaining([
-              expect.objectContaining({ content: '按手册', role: MessageRole.assistant }),
+              expect.objectContaining({
+                content: '按手册',
+                role: MessageRole.assistant,
+                trace: { queries: ['年假怎么算'] },
+              }),
+            ]),
+          }),
+        }),
+      }),
+    );
+  });
+
+  it('stores a clock call without turning it into a search query', async () => {
+    const { prisma, service } = setup();
+    usePublishedAgent(prisma, '', ['search_kb', 'clock']);
+    prisma.conversation.create.mockResolvedValue({ id: 'conv1' });
+    fetchMock.mockImplementation(async (_url: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body));
+      expect(body.tools).toEqual(['search_kb', 'clock']);
+      return sseResponse([
+        'data: {"step":{"name":"clock","status":"start"}}\n\n',
+        'data: {"text":"现在是 16:12。"}\n\n',
+        'data: [DONE]\n\n',
+      ]);
+    });
+
+    await service.ask(
+      user,
+      {
+        agentId: 'a1',
+        messages: [{ role: MessageRole.user, content: '现在是什么时间' }],
+      },
+      fakeResponse(),
+    );
+
+    expect(prisma.conversation.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          messages: expect.objectContaining({
+            create: expect.arrayContaining([
+              expect.objectContaining({
+                content: '现在是 16:12。',
+                trace: { queries: [], tools: ['clock'] },
+              }),
             ]),
           }),
         }),
@@ -429,8 +519,8 @@ describe('ChatService', () => {
   });
 
   it('writes the upstream error and does not store the turn', async () => {
-    const { prisma, access, service } = setup();
-    access.requireReadable.mockResolvedValue({ id: 'kb1', name: '手册' });
+    const { prisma, service } = setup();
+    usePublishedAgent(prisma, '');
     fetchMock.mockResolvedValue(
       sseResponse(['data: {"error":"模型不可用"}\n\n']),
     );
@@ -438,14 +528,35 @@ describe('ChatService', () => {
     await service.ask(
       user,
       {
-        knowledgeId: 'kb1',
-        systemPrompt: '',
+        agentId: 'a1',
         messages: [{ role: MessageRole.user, content: '你好' }],
       },
       fakeResponse(),
     );
 
     expect(prisma.conversation.create).not.toHaveBeenCalled();
+  });
+
+  it('answers without retrieval when the user cannot read the bound knowledge', async () => {
+    const { prisma, service } = setup();
+    usePublishedAgent(prisma, '只根据资料回答');
+    prisma.knowledge.findMany.mockResolvedValue([]);
+    prisma.conversation.create.mockResolvedValue({ id: 'conv1' });
+
+    const res = fakeResponse();
+    await service.ask(
+      user,
+      {
+        agentId: 'a1',
+        messages: [{ role: MessageRole.user, content: '制度在哪' }],
+      },
+      res,
+    );
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(res.chunks[0]).toBe(
+      'data: {"text":"在资料中没有找到相关内容"}\n\n',
+    );
   });
 
   it('does not reveal another user conversation', async () => {

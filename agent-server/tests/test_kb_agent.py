@@ -1,5 +1,6 @@
 import asyncio
 import json
+from datetime import datetime, timezone
 
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage
@@ -7,12 +8,14 @@ from langchain_core.messages import AIMessage
 from rag_server.agent.kb_agent import (
     SEARCH_LIMIT_TEXT,
     AgentMessage,
+    current_time_text,
     is_small_talk,
     recent_messages,
     run_search,
     stream_kb_agent,
 )
-from rag_server.rag.search import format_sources, keep_relevant
+from rag_server.rag.search import format_sources, hybrid_search, kb_filter, keep_relevant
+from pymilvus.exceptions import MilvusException
 
 
 def test_format_sources_keeps_rerank_score() -> None:
@@ -25,6 +28,27 @@ def test_format_sources_keeps_rerank_score() -> None:
     _, citations = format_sources(hits)
 
     assert citations[0]["score"] == 0.8235
+
+
+def test_hybrid_search_uses_rrf_when_milvus_has_no_dashscope_key() -> None:
+    class Client:
+        def __init__(self) -> None:
+            self.rankers: list[str] = []
+
+        def hybrid_search(self, **kwargs):
+            ranker = kwargs["ranker"]
+            self.rankers.append(ranker.name)
+            if ranker.name == "dashscope":
+                raise MilvusException(
+                    message="missing credentials config or configure the MILVUS_DASHSCOPE_API_KEY environment variable"
+                )
+            return [[{"distance": 0.04, "entity": {"content": "制度原文", "doc_id": "d1"}}]]
+
+    client = Client()
+    hits = hybrid_search(client, "chunks", "现在是什么时间", ["kb1"])
+
+    assert client.rankers == ["dashscope", "rrf"]
+    assert hits[0]["entity"]["content"] == "制度原文"
 
 
 def test_keep_relevant_drops_weak_hits() -> None:
@@ -53,8 +77,8 @@ def test_run_search_keeps_the_first_score() -> None:
         del query, kb_id
         return [next(batches)]
 
-    first = run_search("年假", search, "kb1", 0, [])
-    second = run_search("年假怎么算", search, "kb1", first.count, first.citations)
+    first = run_search("年假", search, ["kb1"], 0, [])
+    second = run_search("年假怎么算", search, ["kb1"], first.count, first.citations)
 
     assert first.citations[0]["score"] == 0.9
     assert second.citations == first.citations
@@ -79,12 +103,12 @@ def test_run_search_stops_after_two_lookups() -> None:
 
     def search(query: str, kb_id: str):
         seen.append(query)
-        assert kb_id == "kb1"
+        assert kb_id == ["kb1"]
         return [_hit(query, "doc-1")]
 
-    first = run_search("年假", search, "kb1", 0, [])
-    second = run_search("病假", search, "kb1", first.count, first.citations)
-    third = run_search("再搜一次", search, "kb1", second.count, second.citations)
+    first = run_search("年假", search, ["kb1"], 0, [])
+    second = run_search("病假", search, ["kb1"], first.count, first.citations)
+    third = run_search("再搜一次", search, ["kb1"], second.count, second.citations)
 
     assert "[1]" in first.text
     assert "[2]" in second.text
@@ -99,8 +123,8 @@ def test_run_search_reuses_number_for_the_same_chunk() -> None:
         del query, kb_id
         return [_hit("年假按工龄计算", "doc-1"), _hit("年假按工龄计算", "doc-1")]
 
-    first = run_search("年假", search, "kb1", 0, [])
-    second = run_search("年假怎么算", search, "kb1", first.count, first.citations)
+    first = run_search("年假", search, ["kb1"], 0, [])
+    second = run_search("年假怎么算", search, ["kb1"], first.count, first.citations)
 
     assert first.text == "[1]\n年假按工龄计算"
     assert second.text.startswith("[1]")
@@ -115,8 +139,8 @@ def test_run_search_numbers_a_different_chunk() -> None:
         del query, kb_id
         return [next(batches)]
 
-    first = run_search("年假", search, "kb1", 0, [])
-    second = run_search("病假", search, "kb1", first.count, first.citations)
+    first = run_search("年假", search, ["kb1"], 0, [])
+    second = run_search("病假", search, ["kb1"], first.count, first.citations)
 
     assert "[2]" in second.text
     assert [item["documentId"] for item in second.citations] == ["doc-1", "doc-1"]
@@ -129,8 +153,8 @@ def test_run_search_keeps_the_same_text_from_another_document() -> None:
         del query, kb_id
         return [next(batches)]
 
-    first = run_search("年假", search, "kb1", 0, [])
-    second = run_search("年假", search, "kb1", first.count, first.citations)
+    first = run_search("年假", search, ["kb1"], 0, [])
+    second = run_search("年假", search, ["kb1"], first.count, first.citations)
 
     assert "[2]" in second.text
     assert len(second.citations) == 2
@@ -190,7 +214,7 @@ def test_stream_keeps_one_citation_when_the_same_chunk_is_found_twice() -> None:
             async for line in stream_kb_agent(
                 model,
                 search,
-                "kb1",
+                ["kb1"],
                 "",
                 [AgentMessage(role="user", content="年假怎么算")],
             )
@@ -224,3 +248,110 @@ def test_recent_messages_keeps_the_latest_six() -> None:
     kept = recent_messages(messages)
 
     assert [item.content for item in kept] == ["2", "3", "4", "5", "6", "7"]
+
+
+def test_kb_filter_includes_every_allowed_library() -> None:
+    assert kb_filter(["kb1", "kb2"]) == 'kb_id in ["kb1", "kb2"]'
+
+
+def test_current_time_text_uses_beijing_offset() -> None:
+    moment = datetime(2026, 12, 4, 8, 12, tzinfo=timezone.utc)
+
+    assert current_time_text(moment) == "2026-12-04 16:12:00 星期五（北京时间）"
+
+
+def _payloads(lines: list[str]) -> list[dict]:
+    found = []
+    for line in lines:
+        if line.startswith("data: ") and not line.startswith("data: [DONE]"):
+            found.append(json.loads(line.removeprefix("data: ").strip()))
+    return found
+
+
+def test_clock_question_calls_clock_and_does_not_search() -> None:
+    def search(query: str, kb_ids: list[str]):
+        del query, kb_ids
+        raise AssertionError("should not search")
+
+    model = _ToolModel(
+        messages=iter(
+            [
+                AIMessage(
+                    content="",
+                    tool_calls=[{"name": "clock", "args": {}, "id": "t1", "type": "tool_call"}],
+                ),
+                AIMessage(content="现在是北京时间。"),
+            ]
+        )
+    )
+
+    lines = asyncio.run(
+        _collect(
+            model,
+            search,
+            "现在是什么时间",
+            ["search_kb", "clock"],
+        )
+    )
+    payloads = _payloads(lines)
+
+    assert any(item.get("text") == "现在是北京时间。" for item in payloads)
+    assert any(item.get("step", {}).get("name") == "clock" for item in payloads)
+    assert not any("error" in item for item in payloads)
+
+
+def test_time_question_can_answer_without_a_forced_search() -> None:
+    def search(query: str, kb_ids: list[str]):
+        del query, kb_ids
+        raise AssertionError("should not search")
+
+    model = _ToolModel(messages=iter([AIMessage(content="我没有调用工具。")]))
+    lines = asyncio.run(_collect(model, search, "现在是什么时间", ["search_kb", "clock"]))
+
+    assert any(item.get("text") == "我没有调用工具。" for item in _payloads(lines))
+
+
+def test_search_still_runs_when_the_model_asks_for_it() -> None:
+    seen: list[str] = []
+
+    def search(query: str, kb_ids: list[str]):
+        del kb_ids
+        seen.append(query)
+        return [_hit("年假按工龄计算", "doc-1")]
+
+    model = _ToolModel(
+        messages=iter(
+            [
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "name": "search_kb",
+                            "args": {"query": "现在是什么时间"},
+                            "id": "s1",
+                            "type": "tool_call",
+                        }
+                    ],
+                ),
+                AIMessage(content="按资料回答。"),
+            ]
+        )
+    )
+    lines = asyncio.run(_collect(model, search, "现在是什么时间", ["search_kb", "clock"]))
+
+    assert seen == ["现在是什么时间"]
+    assert any(item.get("text") == "按资料回答。" for item in _payloads(lines))
+
+
+async def _collect(model, search, question: str, tools: list[str]) -> list[str]:
+    return [
+        line
+        async for line in stream_kb_agent(
+            model,
+            search,
+            ["kb1"],
+            "",
+            [AgentMessage(role="user", content=question)],
+            tools,
+        )
+    ]

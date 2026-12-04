@@ -15,6 +15,7 @@ function company(
     phone: '',
     address: '',
     status: Status.NORMAL,
+    defaultAgentId: null,
     createdAt: now,
     updatedAt: now,
     ...partial,

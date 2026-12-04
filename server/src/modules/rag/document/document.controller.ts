@@ -34,7 +34,7 @@ import { CurrentUser } from '../../auth/decorators/current-user.decorator.js';
 import { RequirePermissions } from '../../auth/decorators/permissions.decorator.js';
 import {
   DocumentService,
-  MAX_DOCUMENT_BYTES,
+  DIRECT_UPLOAD_BYTES,
   type DocumentFile,
 } from './document.service.js';
 import {
@@ -51,7 +51,7 @@ import {
 } from './dto/document.dto.js';
 
 const uploadDocument = FileInterceptor('file', {
-  limits: { fileSize: MAX_DOCUMENT_BYTES, files: 1 },
+  limits: { fileSize: DIRECT_UPLOAD_BYTES, files: 1 },
   defParamCharset: 'utf8',
 });
 

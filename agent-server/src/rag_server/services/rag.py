@@ -229,18 +229,21 @@ class RagService:
     # 历史消息由调用方传入，这里不使用 checkpointer。
     def agent_stream(
         self,
-        kb_id: str,
+        kb_ids: list[str],
         system_prompt: str,
         messages: list[AgentMessage],
+        tools: list[str] | None = None,
     ) -> AsyncIterator[str]:
         model = self.get_chat_model()
         client = self.get_client()
         collection = self.collection_name
 
-        def search(query: str, knowledge_id: str):
-            return hybrid_search(client, collection, query, knowledge_id)
+        def search(query: str, knowledge_ids: list[str]):
+            return hybrid_search(client, collection, query, knowledge_ids)
 
-        return stream_kb_agent(model, search, kb_id, system_prompt, messages)
+        return stream_kb_agent(
+            model, search, kb_ids, system_prompt, messages, tools
+        )
 
     # 按知识库 + 文档删除向量。文档还没入库时 delete_count 为 0，也算成功。
     def delete_doc_vectors(self, kb_id: str, doc_id: str) -> dict[str, int]:
@@ -345,8 +348,8 @@ def download_https(url: str) -> bytes:
         raise ValueError("file_url must be https")
     request = urllib.request.Request(url, method="GET")
     with urllib.request.urlopen(request, timeout=60) as response:
-        data = response.read(10 * 1024 * 1024 + 1)
-    if len(data) > 10 * 1024 * 1024:
+        data = response.read(120 * 1024 * 1024 + 1)
+    if len(data) > 120 * 1024 * 1024:
         raise ValueError("file too large")
     return data
 

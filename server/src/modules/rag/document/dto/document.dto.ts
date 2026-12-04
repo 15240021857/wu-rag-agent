@@ -225,3 +225,53 @@ export class DocumentPreviewView {
   @ApiProperty({ nullable: true, description: '原文下载的短期签名地址' })
   downloadUrl!: string | null;
 }
+
+/** 开始一次分片上传，或拿回还没传完的那次。 */
+export class BeginUploadDto {
+  @ApiProperty()
+  @IsString()
+  @IsNotEmpty({ message: '请选择知识库' })
+  @MaxLength(64)
+  @Trim()
+  knowledgeId!: string;
+
+  @ApiProperty({ description: '原始文件名' })
+  @IsString()
+  @IsNotEmpty({ message: '请上传文档' })
+  @MaxLength(180)
+  @Trim()
+  fileName!: string;
+
+  @ApiProperty({ description: '文件字节数' })
+  @Type(() => Number)
+  @IsInt({ message: '文件大小不正确' })
+  @Min(1, { message: '文档内容为空' })
+  @Max(120 * 1024 * 1024, { message: '文件过大' })
+  fileSize!: number;
+
+  @ApiPropertyOptional({ description: '上次没传完时带上，用来续传' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  @Trim()
+  uploadId?: string;
+}
+
+export class UploadSessionView {
+  @ApiProperty()
+  uploadId!: string;
+
+  @ApiProperty({ type: [Number], description: '已经收到的分片序号' })
+  received!: number[];
+
+  @ApiProperty()
+  chunkSize!: number;
+}
+
+export class UploadChunkDto {
+  @ApiProperty({ description: '从 0 开始的分片序号' })
+  @Type(() => Number)
+  @IsInt({ message: '分片序号不正确' })
+  @Min(0, { message: '分片序号不正确' })
+  index!: number;
+}

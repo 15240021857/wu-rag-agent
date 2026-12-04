@@ -1,6 +1,8 @@
 import type { ChunkMethod, KnowledgeVisibility, VectorStatus } from '@/types/rag'
 
-export const MAX_DOCUMENT_BYTES = 10 * 1024 * 1024
+export const DIRECT_UPLOAD_BYTES = 10 * 1024 * 1024
+export const UPLOAD_CHUNK_BYTES = 5 * 1024 * 1024
+export const MAX_DOCUMENT_BYTES = 120 * 1024 * 1024
 
 /** 向量化状态轮询间隔。解析和入库通常要数秒，3 秒查一次即可。 */
 export const VECTOR_POLL_MS = 3000

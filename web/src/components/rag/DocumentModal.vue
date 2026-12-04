@@ -1,22 +1,20 @@
 <script setup lang="ts">
-import { createDocument, fetchDocument, fetchKnowledges, previewChunkText } from '@/api/rag'
+import { fetchDocument, fetchKnowledges, previewChunkText, uploadKnowledgeFile } from '@/api/rag'
 import ChunkPreviewList from '@/components/rag/ChunkPreviewList.vue'
 import ChunkSettings from '@/components/rag/ChunkSettings.vue'
+import FileDrop from '@/components/rag/FileDrop.vue'
 import {
   canPreviewChunkFile,
   DEFAULT_CHUNK_SEPARATOR,
   DEFAULT_CHUNK_SIZE,
   defaultChunkMethod,
-  DOCUMENT_ACCEPT,
-  DOCUMENT_TYPE_MESSAGE,
-  isAcceptedDocument,
-  MAX_DOCUMENT_BYTES,
+  DIRECT_UPLOAD_BYTES,
   VECTOR_POLL_MS,
 } from '@/constants/rag'
 import type { ChunkChoice, DocumentChunk, VectorStatus } from '@/types/rag'
 import { formatFileSize } from '@/utils/format'
-import { CheckCircleFilled, CloseCircleFilled, InboxOutlined, LoadingOutlined } from '@ant-design/icons-vue'
-import { message, type FormInstance, type UploadProps } from 'ant-design-vue'
+import { CheckCircleFilled, CloseCircleFilled, LoadingOutlined } from '@ant-design/icons-vue'
+import { message, type FormInstance } from 'ant-design-vue'
 import { computed, onUnmounted, reactive, ref, watch } from 'vue'
 
 const props = defineProps<{
@@ -37,6 +35,7 @@ const emit = defineEmits<{
 
 const formRef = ref<FormInstance>()
 const saving = ref(false)
+const uploadPercent = ref(0)
 const previewing = ref(false)
 const previewed = ref(false)
 const chunks = ref<DocumentChunk[]>([])
@@ -54,7 +53,14 @@ const form = reactive({
 })
 
 /** txt / md 可以在弹窗里预览；pdf 等要等服务端解析，这里不预览 */
-const canPreview = computed(() => (file.value ? canPreviewChunkFile(file.value.name) : false))
+const canPreview = computed(() => {
+  if (!file.value || file.value.size > DIRECT_UPLOAD_BYTES) return false
+  return canPreviewChunkFile(file.value.name)
+})
+
+const previewTooLarge = computed(() =>
+  Boolean(file.value && file.value.size > DIRECT_UPLOAD_BYTES && canPreviewChunkFile(file.value.name)),
+)
 
 const rules = {
   knowledgeId: [{ required: true, message: '请选择知识库' }],
@@ -113,26 +119,7 @@ function applyFile(next: File) {
   form.chunkMethod = defaultChunkMethod(next.name)
   previewed.value = false
   chunks.value = []
-}
-
-/** 拦截 antd 自动上传，先校验类型、大小、空文件 */
-const beforeUpload: UploadProps['beforeUpload'] = (raw) => {
-  if (createdId.value) return false
-  const next = raw as File
-  if (!isAcceptedDocument(next.name)) {
-    message.error(DOCUMENT_TYPE_MESSAGE)
-    return false
-  }
-  if (next.size > MAX_DOCUMENT_BYTES) {
-    message.error('文件不能超过 10MB')
-    return false
-  }
-  if (next.size <= 0) {
-    message.error('文档内容为空')
-    return false
-  }
-  applyFile(next)
-  return false
+  uploadPercent.value = 0
 }
 
 function clearFile() {
@@ -212,7 +199,9 @@ async function onConfirm() {
   }
   saving.value = true
   try {
-    const document = await createDocument(form.knowledgeId, selected, rule)
+    const document = await uploadKnowledgeFile(form.knowledgeId, selected, rule, (percent) => {
+      uploadPercent.value = percent
+    })
     createdId.value = document.id
     vectorStatus.value = document.vectorStatus
     message.success('已开始处理')
@@ -270,11 +259,7 @@ onUnmounted(stopPoll)
       </a-form-item>
     </a-form>
     <!-- 还没选文件：拖拽上传 -->
-    <a-upload-dragger v-if="!file" :before-upload="beforeUpload" :show-upload-list="false" :accept="DOCUMENT_ACCEPT">
-      <p class="upload-icon"><InboxOutlined /></p>
-      <p>点击或拖拽上传文档</p>
-      <p class="upload-hint">支持 txt、md、markdown、pdf、docx、xlsx、csv、ppt，不超过 10MB。PDF 含扫描件，上传后由服务端 OCR、切块并向量化。</p>
-    </a-upload-dragger>
+    <FileDrop v-if="!file" :disabled="Boolean(createdId)" @select="applyFile" />
     <!-- 已选文件 -->
     <div v-else class="file-row">
       <div>
@@ -283,6 +268,7 @@ onUnmounted(stopPoll)
       </div>
       <a-button v-if="!createdId" type="link" @click="clearFile">重新选择</a-button>
     </div>
+    <a-progress v-if="saving && file && file.size > DIRECT_UPLOAD_BYTES" :percent="uploadPercent" />
     <!-- 分段设置 + 分块预览。txt/md 可预览，pdf 等提示去列表里看 -->
     <div v-if="file && !createdId" class="split-layout">
       <div>
@@ -303,7 +289,14 @@ onUnmounted(stopPoll)
       <div class="preview-pane">
         <strong>分块预览</strong>
         <a-alert
-          v-if="!canPreview"
+          v-if="previewTooLarge"
+          type="info"
+          show-icon
+          message="大文件不在这里预览"
+          description="超过 10MB 的文本先上传。处理完成后，在文档列表里查看和调整分块。"
+        />
+        <a-alert
+          v-else-if="!canPreview"
           type="info"
           show-icon
           message="列表里再看分块"

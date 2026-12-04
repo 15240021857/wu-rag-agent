@@ -37,10 +37,20 @@ function uid(prefix: string) {
 
 const menus: DbMenu[] = [
   { id: 'm_dashboard', parentId: null, name: '工作台', path: '/dashboard', component: 'dashboard/index', icon: 'DashboardOutlined', sort: 1, type: 'MENU', permission: '' },
-  { id: 'm_rag_chat', parentId: null, name: '知识库问答', path: '/chat', component: 'rag/chat/index', icon: 'CommentOutlined', sort: 2, type: 'MENU', permission: 'rag:chat:query' },
-  { id: 'm_rag', parentId: null, name: '知识库管理', path: '/rag', component: '', icon: 'BookOutlined', sort: 3, type: 'DIR', permission: '' },
-  { id: 'm_kb', parentId: 'm_rag', name: '知识库管理', path: '/rag/knowledge', component: 'rag/knowledge/index', icon: 'ReadOutlined', sort: 1, type: 'MENU', permission: 'rag:knowledge:query' },
-  { id: 'm_doc', parentId: 'm_rag', name: '文档管理', path: '/rag/document', component: 'rag/document/index', icon: 'FileTextOutlined', sort: 2, type: 'MENU', permission: 'rag:document:query' },
+  { id: 'm_affairs', parentId: null, name: '办事中心', path: '/affairs', component: '', icon: 'AuditOutlined', sort: 2, type: 'DIR', permission: '' },
+  { id: 'm_affairs_approve', parentId: 'm_affairs', name: '待我审批', path: '/affairs/approve', component: 'blank/index', icon: 'AuditOutlined', sort: 1, type: 'MENU', permission: '' },
+  { id: 'm_affairs_mine', parentId: 'm_affairs', name: '我的申请', path: '/affairs/mine', component: 'blank/index', icon: 'SolutionOutlined', sort: 2, type: 'MENU', permission: '' },
+  { id: 'm_affairs_leave', parentId: 'm_affairs', name: '请假', path: '/affairs/leave', component: 'blank/index', icon: 'ProfileOutlined', sort: 3, type: 'MENU', permission: '' },
+  { id: 'm_affairs_seal', parentId: 'm_affairs', name: '用印申请', path: '/affairs/seal', component: 'blank/index', icon: 'FileTextOutlined', sort: 4, type: 'MENU', permission: '' },
+  { id: 'm_rag', parentId: null, name: '智能体中心', path: '/agent', component: '', icon: 'AppstoreOutlined', sort: 3, type: 'DIR', permission: '' },
+  { id: 'm_rag_chat', parentId: 'm_rag', name: '智能体问答', path: '/agent/chat', component: 'rag/chat/index', icon: 'CommentOutlined', sort: 1, type: 'MENU', permission: 'rag:chat:query' },
+  { id: 'm_agent', parentId: 'm_rag', name: '智能体管理', path: '/agent/manage', component: 'rag/agent/index', icon: 'ClusterOutlined', sort: 2, type: 'MENU', permission: 'rag:agent:query' },
+  { id: 'b_agent_create', parentId: 'm_agent', name: '创建智能体', path: '', component: '', icon: '', sort: 1, type: 'BUTTON', permission: 'rag:agent:create' },
+  { id: 'b_agent_update', parentId: 'm_agent', name: '编辑智能体', path: '', component: '', icon: '', sort: 2, type: 'BUTTON', permission: 'rag:agent:update' },
+  { id: 'b_agent_publish', parentId: 'm_agent', name: '发布智能体', path: '', component: '', icon: '', sort: 3, type: 'BUTTON', permission: 'rag:agent:publish' },
+  { id: 'b_agent_delete', parentId: 'm_agent', name: '删除智能体', path: '', component: '', icon: '', sort: 4, type: 'BUTTON', permission: 'rag:agent:delete' },
+  { id: 'm_kb', parentId: 'm_rag', name: '知识库管理', path: '/agent/knowledge', component: 'rag/knowledge/index', icon: 'ReadOutlined', sort: 3, type: 'MENU', permission: 'rag:knowledge:query' },
+  { id: 'm_doc', parentId: 'm_rag', name: '文档管理', path: '/agent/document', component: 'rag/document/index', icon: 'FileTextOutlined', sort: 4, type: 'MENU', permission: 'rag:document:query' },
   { id: 'b_kb_create', parentId: 'm_rag_chat', name: '新增知识库', path: '', component: '', icon: '', sort: 1, type: 'BUTTON', permission: 'rag:knowledge:create' },
   { id: 'b_doc_create', parentId: 'm_rag_chat', name: '新增文档', path: '', component: '', icon: '', sort: 2, type: 'BUTTON', permission: 'rag:document:create' },
   { id: 'b_kb_update', parentId: 'm_kb', name: '编辑知识库', path: '', component: '', icon: '', sort: 1, type: 'BUTTON', permission: 'rag:knowledge:update' },
@@ -74,8 +84,18 @@ const menus: DbMenu[] = [
 const allMenuIds = menus.map((item) => item.id)
 const companyMenuIds = [
   'm_dashboard',
+  'm_affairs',
+  'm_affairs_approve',
+  'm_affairs_mine',
+  'm_affairs_leave',
+  'm_affairs_seal',
   'm_rag_chat',
   'm_rag',
+  'm_agent',
+  'b_agent_create',
+  'b_agent_update',
+  'b_agent_publish',
+  'b_agent_delete',
   'm_kb',
   'm_doc',
   'b_kb_create',
@@ -114,7 +134,7 @@ const depts: DbDept[] = [
 const roles: DbRole[] = [
   { id: 'r_super', name: '超级管理员', code: 'SUPER_ADMIN', sort: 1, status: 'NORMAL', dataScope: 'ALL', remark: '系统全部权限', menuIds: allMenuIds, updatedAt: '2024-06-01T02:00:00.000Z' },
   { id: 'r_company', name: '公司管理员', code: 'COMPANY_ADMIN', sort: 2, status: 'NORMAL', dataScope: 'COMPANY', remark: '管理本公司的用户、组织与知识库', menuIds: companyMenuIds, updatedAt: '2024-06-01T02:10:00.000Z' },
-  { id: 'r_staff', name: '普通员工', code: 'STAFF', sort: 3, status: 'NORMAL', dataScope: 'SELF', remark: '可访问工作台和知识库问答', menuIds: ['m_dashboard', 'm_rag_chat', 'b_kb_create', 'b_doc_create'], updatedAt: '2024-06-01T02:20:00.000Z' },
+  { id: 'r_staff', name: '普通员工', code: 'STAFF', sort: 3, status: 'NORMAL', dataScope: 'SELF', remark: '可访问工作台、办事和智能体问答', menuIds: ['m_dashboard', 'm_affairs', 'm_affairs_approve', 'm_affairs_mine', 'm_affairs_leave', 'm_affairs_seal', 'm_rag_chat', 'b_kb_create', 'b_doc_create'], updatedAt: '2024-06-01T02:20:00.000Z' },
 ]
 
 const deptCycle = ['d_jn_fin', 'd_jn_rd', 'd_qd_admin', 'd_qd_fin', 'd_qd_rd', 'd_sd_admin']

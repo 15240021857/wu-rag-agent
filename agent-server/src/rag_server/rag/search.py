@@ -1,6 +1,11 @@
 """混合检索和重排。返回资料原文和引用，不生成回答。"""
 
 from pymilvus import AnnSearchRequest, Function, FunctionType, MilvusClient
+from pymilvus.exceptions import MilvusException
+
+from rag_server.core.logging import get_logger
+
+log = get_logger(__name__)
 
 # ---------------------------------------------------------------------------
 # 过滤表达式
@@ -12,8 +17,12 @@ def milvus_quote(value: str) -> str:
     return f'"{escaped}"'
 
 
-def kb_filter(kb_id: str) -> str:
-    return f"kb_id == {milvus_quote(kb_id)}"
+def kb_filter(kb_ids: list[str]) -> str:
+    """一次检索可以覆盖多个知识库。只有一个时仍用等号，方便看过滤条件。"""
+    if len(kb_ids) == 1:
+        return f"kb_id == {milvus_quote(kb_ids[0])}"
+    inner = ", ".join(milvus_quote(item) for item in kb_ids)
+    return f"kb_id in [{inner}]"
 
 
 def doc_filter(kb_id: str, doc_id: str) -> str:
@@ -33,26 +42,30 @@ def delete_count_of(result: object) -> int:
 # gte-rerank-v2 的相关度写在命中的 distance 里，越大越相关，不是几何距离。
 # ---------------------------------------------------------------------------
 
+# 重排后最多留下的条数。多个知识库放在一起比，留 5 条减少漏掉相关片段。
+RERANK_LIMIT = 5
+
+
 # 低于这个相关度的分块不交给模型，也不返回给前端。看真实问答后再调这一个数。
 MIN_RERANK_SCORE = 0.3
 
 
-def dense_request(query_embedding, kb_id: str, limit=10):
+def dense_request(query_embedding, kb_ids: list[str], limit=10):
     return AnnSearchRequest(
         data=[query_embedding],
         anns_field="dense",
         param={"metric_type": "COSINE"},
-        filter=kb_filter(kb_id),
+        filter=kb_filter(kb_ids),
         limit=limit,
     )
 
 
-def sparse_request(query_embedding, kb_id: str, limit=10):
+def sparse_request(query_embedding, kb_ids: list[str], limit=10):
     return AnnSearchRequest(
         data=[query_embedding],
         anns_field="sparse",
         param={"metric_type": "BM25"},
-        filter=kb_filter(kb_id),
+        filter=kb_filter(kb_ids),
         limit=limit,
     )
 
@@ -123,20 +136,43 @@ def hybrid_search(
     client: MilvusClient,
     collection_name: str,
     query: str,
-    kb_id: str,
+    kb_ids: list[str],
 ) -> list:
-    """稠密加稀疏召回，再重排。丢掉低相关块，最多留 2 条。"""
+    """稠密加稀疏召回，再重排。丢掉低相关块，最多留 5 条。
+
+    千问重排要在 Milvus 进程里配置 MILVUS_DASHSCOPE_API_KEY。
+    没配时改用 RRF，避免一次问答直接失败。RRF 的分不是 0 到 1 的相关度，不再按 0.3 过滤。
+    没有知识库 id 时不请求 Milvus。
+    """
+    if not kb_ids:
+        return []
+    try:
+        hits = _run_hybrid(client, collection_name, query, kb_ids, dashscope_reranker(query))
+        return keep_relevant(hits)
+    except MilvusException as exc:
+        if not rerank_credentials_missing(exc):
+            raise
+        log.warning("Milvus 未配置千问重排密钥，本次改用 RRF")
+        return _run_hybrid(client, collection_name, query, kb_ids, rrf_ranker())
+
+
+def rerank_credentials_missing(exc: MilvusException) -> bool:
+    text = str(exc)
+    return "MILVUS_DASHSCOPE_API_KEY" in text or "missing credentials" in text
+
+
+def _run_hybrid(client: MilvusClient, collection_name: str, query: str, kb_ids: list[str], ranker: Function) -> list:
     rerank_res = client.hybrid_search(
         collection_name=collection_name,
-        reqs=[dense_request(query, kb_id, 10), sparse_request(query, kb_id, 10)],
-        ranker=dashscope_reranker(query),
-        limit=2,
+        reqs=[dense_request(query, kb_ids, 10), sparse_request(query, kb_ids, 10)],
+        ranker=ranker,
+        limit=RERANK_LIMIT,
         output_fields=["content", "kb_id", "doc_id"],
     )
     hits = rerank_res[0] if rerank_res else []
     if not isinstance(hits, list):
         return []
-    return keep_relevant(hits)
+    return hits
 
 
 def search_knowledge(
@@ -146,7 +182,7 @@ def search_knowledge(
     kb_id: str,
 ) -> tuple[str, list[dict[str, str | int | float]]]:
     """给旧的单次问答用：检索一次并从 1 开始编号。"""
-    return format_sources(hybrid_search(client, collection_name, query, kb_id))
+    return format_sources(hybrid_search(client, collection_name, query, [kb_id]))
 
 
 # ---------------------------------------------------------------------------

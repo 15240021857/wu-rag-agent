@@ -150,7 +150,7 @@ function onDelete(record: KnowledgeDocument) {
 async function onReset() {
   const hasQuery = typeof route.query.knowledgeId === 'string'
   await reset()
-  if (hasQuery) await router.replace({ path: '/rag/document' })
+  if (hasQuery) await router.replace({ path: '/agent/document' })
 }
 
 async function onKnowledgeSaved() {

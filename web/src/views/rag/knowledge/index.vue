@@ -41,7 +41,7 @@ function openEdit(record: Knowledge) {
 }
 
 function openDocuments(record: Knowledge) {
-  void router.push({ path: '/rag/document', query: { knowledgeId: record.id } })
+  void router.push({ path: '/agent/document', query: { knowledgeId: record.id } })
 }
 
 function onDelete(record: Knowledge) {

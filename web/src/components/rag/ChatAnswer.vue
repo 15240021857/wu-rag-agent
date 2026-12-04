@@ -15,6 +15,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (event: 'open', citation: Citation, index: number): void
+  (event: 'trace'): void
 }>()
 
 const blocks = computed(() => renderAnswer(props.content))
@@ -41,7 +42,9 @@ function scoreText(score: number | undefined) {
 <template>
   <article class="answer-card">
     <ul v-if="steps?.length" class="steps">
-      <li v-for="(query, stepIndex) in steps" :key="`${query}-${stepIndex}`">检索：{{ query }}</li>
+      <li v-for="(query, stepIndex) in steps" :key="`${query}-${stepIndex}`">
+        {{ query === 'clock' ? '当前时间' : `检索：${query}` }}
+      </li>
     </ul>
     <p v-if="pending && !content && !steps?.length" class="pending">正在检索知识库…</p>
     <p v-else-if="pending && !content && !searching" class="pending">正在组织回答…</p>
@@ -80,6 +83,7 @@ function scoreText(score: number | undefined) {
         <span v-if="scoreText(cite.score)" class="source-score">{{ scoreText(cite.score) }}</span>
       </button>
     </div>
+    <button v-if="content" type="button" class="trace-link" @click="emit('trace')">查看轨迹</button>
   </article>
 </template>
 
@@ -203,5 +207,15 @@ li + li {
   color: #8b93a7;
   font-size: 12px;
   font-variant-numeric: tabular-nums;
+}
+
+.trace-link {
+  margin-top: 8px;
+  padding: 0;
+  color: #3a67e8;
+  font-size: 13px;
+  background: transparent;
+  border: 0;
+  cursor: pointer;
 }
 </style>

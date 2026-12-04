@@ -4,6 +4,7 @@ import {
   Delete,
   Get,
   HttpCode,
+  Query,
   HttpStatus,
   Param,
   Post,
@@ -28,9 +29,12 @@ import { RequirePermissions } from '../../auth/decorators/permissions.decorator.
 import { ChatService } from './chat.service.js';
 import {
   ChatMessageView,
+  ChatOptionsView,
   ChatPayloadDto,
+  MessageTraceView,
   CitationView,
   ConversationDetailView,
+  ConversationQueryDto,
   ConversationSummaryView,
 } from './dto/chat.dto.js';
 
@@ -40,12 +44,20 @@ import {
 export class ChatController {
   constructor(private readonly chatService: ChatService) {}
 
+  @Get('chat/agents')
+  @RequirePermissions('rag:chat:query')
+  @ApiOperation({ summary: '可提问的已发布智能体', operationId: 'listChatAgents' })
+  @ApiOkData(ChatOptionsView)
+  options(@CurrentUser() user: AuthUser) {
+    return this.chatService.options(user);
+  }
+
   @Get('conversations')
   @RequirePermissions('rag:chat:query')
   @ApiOperation({ summary: '我的对话', operationId: 'listConversations' })
   @ApiOkList(ConversationSummaryView)
-  list(@CurrentUser() user: AuthUser) {
-    return this.chatService.list(user);
+  list(@CurrentUser() user: AuthUser, @Query() query: ConversationQueryDto) {
+    return this.chatService.list(user, query.agentId, query.debug);
   }
 
   @Post('chat')
@@ -64,7 +76,7 @@ export class ChatController {
   @Get('conversations/:id')
   @RequirePermissions('rag:chat:query')
   @ApiOperation({ summary: '对话详情', operationId: 'getConversation' })
-  @ApiExtraModels(ChatMessageView, CitationView)
+  @ApiExtraModels(ChatMessageView, CitationView, MessageTraceView)
   @ApiOkData(ConversationDetailView)
   findOne(@CurrentUser() user: AuthUser, @Param('id') id: string) {
     return this.chatService.findOne(user, id);

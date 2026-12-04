@@ -13,8 +13,19 @@ const routes: RouteRecordRaw[] = [
     path: '/',
     name: 'Layout',
     component: () => import('@/layouts/BasicLayout.vue'),
-    children: [],
+    children: [
+      {
+        path: 'agent/arrange',
+        name: 'AgentArrange',
+        component: () => import('@/views/rag/agent/arrange.vue'),
+        meta: { title: '智能体编排' },
+      },
+    ],
   },
+  { path: '/chat', redirect: (to) => ({ path: '/agent/chat', query: to.query }) },
+  { path: '/rag/document', redirect: (to) => ({ path: '/agent/document', query: to.query }) },
+  { path: '/rag/knowledge', redirect: '/agent/knowledge' },
+  { path: '/rag', redirect: '/agent/knowledge' },
   {
     path: '/:pathMatch(.*)*',
     name: 'NotFound',

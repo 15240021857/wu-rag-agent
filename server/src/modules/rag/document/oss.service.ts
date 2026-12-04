@@ -30,7 +30,7 @@ export class OssService {
   }
 
   /** 把上传文件的字节放进私有桶。contentType 要写对，浏览器预览 PDF 时才认。 */
-  async put(objectKey: string, body: Buffer, contentType: string) {
+  async put(objectKey: string, body: Buffer | NodeJS.ReadableStream, contentType: string) {
     await this.storageClient().put(objectKey, body, {
       headers: { 'Content-Type': contentType },
     });
