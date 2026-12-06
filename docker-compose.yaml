@@ -58,6 +58,7 @@ services:
       LANGSMITH_TRACING: ${LANGSMITH_TRACING:-false}
       LANGSMITH_API_KEY: ${LANGSMITH_API_KEY:-}
       LANGSMITH_PROJECT: ${LANGSMITH_PROJECT:-wu-rag-agent}
+      LANGSMITH_ENDPOINT: ${LANGSMITH_ENDPOINT:-https://api.smith.langchain.com}
       # 容器里的 127.0.0.1 是它自己。ECS 部署文件会把同一网络里的 Milvus 地址写进 .env。
       MILVUS_URI: ${MILVUS_URI:-http://127.0.0.1:19530}
     ports:

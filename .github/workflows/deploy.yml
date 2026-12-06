@@ -153,6 +153,10 @@ jobs:
           OSS_PUBLIC_ENDPOINT: ${{ vars.OSS_PUBLIC_ENDPOINT }}
           OSS_INTERNAL_ENDPOINT: ${{ vars.OSS_INTERNAL_ENDPOINT }}
           WEB_PORT: ${{ vars.WEB_PORT }}
+          LANGSMITH_API_KEY: ${{ secrets.LANGSMITH_API_KEY }}
+          LANGSMITH_TRACING: ${{ vars.LANGSMITH_TRACING }}
+          LANGSMITH_PROJECT: ${{ vars.LANGSMITH_PROJECT }}
+          LANGSMITH_ENDPOINT: ${{ vars.LANGSMITH_ENDPOINT }}
           IMAGE_TAG: ${{ github.sha }}
         run: |
           python3 << 'PY'
@@ -170,6 +174,9 @@ jobs:
               "OSS_SIGN_INGEST_SECONDS": "1800",
               "OSS_SIGN_PREVIEW_SECONDS": "600",
               "MILVUS_URI": "http://standalone:19530",
+              "LANGSMITH_TRACING": "false",
+              "LANGSMITH_PROJECT": "wu-rag-agent",
+              "LANGSMITH_ENDPOINT": "https://api.smith.langchain.com",
           }
           required = [
               "POSTGRES_PASSWORD",
@@ -205,6 +212,15 @@ jobs:
               )
           if missing:
               raise SystemExit("缺少配置: " + ", ".join(missing))
+          tracing = values["LANGSMITH_TRACING"].strip().lower()
+          if tracing not in ("true", "false"):
+              raise SystemExit("LANGSMITH_TRACING 只能是 true 或 false")
+          values["LANGSMITH_TRACING"] = tracing
+          api_key = os.environ.get("LANGSMITH_API_KEY", "").strip()
+          if tracing == "true" and not api_key:
+              raise SystemExit("LANGSMITH_TRACING=true 时必须配置 LANGSMITH_API_KEY")
+          if api_key:
+              values["LANGSMITH_API_KEY"] = api_key
           for key, value in values.items():
               if "\n" in value or "\r" in value:
                   raise SystemExit(key + " 不能包含换行")
