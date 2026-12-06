@@ -1,3 +1,4 @@
+import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -14,11 +15,21 @@ setup_logging()
 log = get_logger(__name__)
 
 
+def log_langsmith() -> None:
+    """启动时说明 LangSmith 追踪开没开。不打印 API Key。"""
+    if os.getenv("LANGSMITH_TRACING", "").lower() == "true":
+        project = os.getenv("LANGSMITH_PROJECT") or "default"
+        log.info("langsmith tracing on, project=%s", project)
+        return
+    log.info("langsmith tracing off")
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     base = f"http://{settings.host}:{settings.port}"
     log.info("docs: %s/docs", base)
     log.info("redoc: %s/redoc", base)
+    log_langsmith()
     yield
 
 

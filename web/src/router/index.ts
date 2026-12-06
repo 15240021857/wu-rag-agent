@@ -20,6 +20,12 @@ const routes: RouteRecordRaw[] = [
         component: () => import('@/views/rag/agent/arrange.vue'),
         meta: { title: '智能体编排' },
       },
+      {
+        path: 'affairs/:type/form',
+        name: 'AffairForm',
+        component: () => import('@/views/affair/form.vue'),
+        meta: { title: '办事申请' },
+      },
     ],
   },
   { path: '/chat', redirect: (to) => ({ path: '/agent/chat', query: to.query }) },

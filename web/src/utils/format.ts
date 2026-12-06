@@ -13,6 +13,19 @@ export function formatDateTime(value: string) {
   return dayjs(value).format('YYYY-MM-DD HH:mm')
 }
 
+/** 消息条上的时间，例如 12月4日 15:52。 */
+export function formatMessageTime(value: string) {
+  if (!value) return ''
+  return dayjs(value).format('M月D日 HH:mm')
+}
+
+/** 耗时。不足 1 秒写毫秒，否则保留一位小数。 */
+export function formatElapsed(ms: number) {
+  if (!Number.isFinite(ms) || ms < 0) return ''
+  if (ms < 1000) return `${Math.round(ms)} 毫秒`
+  return `${(ms / 1000).toFixed(1)} 秒`
+}
+
 export function dataScopeLabel(value: DataScope) {
   return DATA_SCOPE_LABEL[value]
 }

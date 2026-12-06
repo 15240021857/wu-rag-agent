@@ -10,6 +10,7 @@ import { ConfigService } from '@nestjs/config';
 import {
   AgentStatus,
   KnowledgeVisibility,
+  MessageReaction,
   MessageRole,
   Prisma,
 } from '@prisma/client';
@@ -27,6 +28,7 @@ import {
   CitationView,
   ConversationDetailView,
   ConversationSummaryView,
+  MessageFeedbackDto,
 } from './dto/chat.dto.js';
 import { readSse, type IncomingCitation, type SsePiece } from './retrieve.js';
 import { publishedToolNames } from './clock-question.js';
@@ -40,7 +42,7 @@ const summaryInclude = {
 } as const satisfies Prisma.ConversationInclude;
 
 const detailInclude = {
-  agent: { select: { name: true } },
+  agent: { select: { name: true, tools: true, publishedTools: true } },
   knowledge: { select: { name: true } },
   messages: { orderBy: { sort: 'asc' as const } },
 } as const satisfies Prisma.ConversationInclude;
@@ -71,6 +73,10 @@ interface StoredMessage {
   content: string;
   citations?: Prisma.InputJsonValue;
   trace?: Prisma.InputJsonValue;
+  /** 只写在本轮新回答上。更早的回答从库里原样带回。 */
+  elapsedMs?: number;
+  totalTokens?: number;
+  firstTokenMs?: number;
 }
 
 interface PriorMessage {
@@ -78,6 +84,19 @@ interface PriorMessage {
   content: string;
   citations: Prisma.JsonValue | null;
   trace: Prisma.JsonValue | null;
+  createdAt: Date;
+  elapsedMs: number | null;
+  totalTokens: number | null;
+  firstTokenMs: number | null;
+  reaction: MessageReaction | null;
+  feedback: string | null;
+}
+
+/** 模型这一轮回报的用量。没有的字段不落库。 */
+interface TurnUsage {
+  elapsedMs?: number;
+  totalTokens?: number;
+  firstTokenMs?: number;
 }
 
 @Injectable()
@@ -159,6 +178,35 @@ export class ChatService {
     return null;
   }
 
+  /** 给自己的一条助手回答点赞或点踩。reaction 为空时取消。 */
+  async feedback(user: AuthUser, id: string, dto: MessageFeedbackDto) {
+    const message = await this.prisma.chatMessage.findFirst({
+      where: { id, conversation: { userId: user.id } },
+      select: { id: true, role: true },
+    });
+    if (!message) throw new NotFoundException('消息不存在');
+    if (message.role !== MessageRole.assistant) {
+      throw new BadRequestException('只能评价助手回答');
+    }
+    const reaction =
+      dto.reaction === MessageReaction.UP || dto.reaction === MessageReaction.DOWN
+        ? dto.reaction
+        : null;
+    const saved = await this.prisma.chatMessage.update({
+      where: { id: message.id },
+      data: {
+        reaction,
+        feedback: dto.feedback?.trim() || null,
+      },
+      select: { id: true, reaction: true, feedback: true },
+    });
+    return {
+      id: saved.id,
+      reaction: saved.reaction,
+      feedback: saved.feedback ?? '',
+    };
+  }
+
   async ask(user: AuthUser, dto: ChatPayloadDto, res: Response): Promise<void> {
     const history = dto.messages.map((message) => ({
       role: message.role,
@@ -172,7 +220,7 @@ export class ChatService {
     if (!turn.knowledgeIds.length && !turn.tools.includes('clock')) {
       this.startSse(res);
       this.writeSse(res, JSON.stringify({ text: EMPTY_KB_ANSWER }));
-      await this.finish(res, user, turn, history, EMPTY_KB_ANSWER, [], [], []);
+      await this.finish(res, user, turn, history, EMPTY_KB_ANSWER, [], [], [], {}, '');
       this.endSse(res);
       return;
     }
@@ -192,6 +240,8 @@ export class ChatService {
     let citations: CitationView[] = [];
     let queries: string[] = [];
     let tools: string[] = [];
+    let usage: TurnUsage = {};
+    let thinking = '';
     try {
       while (true) {
         const { done, value } = await reader.read();
@@ -208,11 +258,15 @@ export class ChatService {
           citations,
           queries,
           tools,
+          usage,
+          thinking,
         );
         answer = forwarded.answer;
         citations = forwarded.citations;
         queries = forwarded.queries;
         tools = forwarded.tools;
+        usage = forwarded.usage;
+        thinking = forwarded.thinking;
         if (forwarded.finished) return;
         if (done) break;
       }
@@ -393,12 +447,31 @@ export class ChatService {
     citations: CitationView[],
     queries: string[],
     tools: string[],
+    usage: TurnUsage,
+    thinking: string,
   ) {
     let next = answer;
     let named = citations;
     let asked = queries;
     let used = tools;
+    let spent = usage;
+    let thought = thinking;
     for (const piece of pieces) {
+      if (piece.kind === 'thinking') {
+        thought += piece.text;
+        this.writeSse(res, JSON.stringify({ thinking: piece.text }));
+        continue;
+      }
+      if (piece.kind === 'usage') {
+        spent = {
+          ...spent,
+          ...(piece.elapsedMs === undefined ? {} : { elapsedMs: piece.elapsedMs }),
+          ...(piece.totalTokens === undefined ? {} : { totalTokens: piece.totalTokens }),
+          ...(piece.firstTokenMs === undefined ? {} : { firstTokenMs: piece.firstTokenMs }),
+        };
+        this.writeSse(res, JSON.stringify({ usage: spent }));
+        continue;
+      }
       if (piece.kind === 'text') {
         next += piece.text;
         this.writeSse(res, JSON.stringify({ text: piece.text }));
@@ -431,6 +504,8 @@ export class ChatService {
               name: piece.name,
               status: piece.status,
               ...(piece.query ? { query: piece.query } : {}),
+              ...(piece.result ? { result: piece.result } : {}),
+              ...(piece.kbIds?.length ? { kbIds: piece.kbIds } : {}),
             },
           }),
         );
@@ -438,12 +513,36 @@ export class ChatService {
       }
       if (piece.kind === 'error') {
         this.writeSse(res, JSON.stringify({ error: piece.message }));
-        return { answer: next, citations: named, queries: asked, tools: used, finished: true };
+        return {
+          answer: next,
+          citations: named,
+          queries: asked,
+          tools: used,
+          usage: spent,
+          thinking: thought,
+          finished: true,
+        };
       }
-      await this.finish(res, user, turn, history, next, named, asked, used);
-      return { answer: next, citations: named, queries: asked, tools: used, finished: true };
+      await this.finish(res, user, turn, history, next, named, asked, used, spent, thought);
+      return {
+        answer: next,
+        citations: named,
+        queries: asked,
+        tools: used,
+        usage: spent,
+        thinking: thought,
+        finished: true,
+      };
     }
-    return { answer: next, citations: named, queries: asked, tools: used, finished: false };
+    return {
+      answer: next,
+      citations: named,
+      queries: asked,
+      tools: used,
+      usage: spent,
+      thinking: thought,
+      finished: false,
+    };
   }
 
   private async nameCitations(
@@ -478,7 +577,10 @@ export class ChatService {
     citations: CitationView[],
     queries: string[],
     tools: string[],
+    usage: TurnUsage,
+    thinking: string,
   ) {
+    const trace = messageTrace(queries, tools, thinking);
     try {
       const id = await this.persist(user.id, turn, [
         ...history,
@@ -486,9 +588,10 @@ export class ChatService {
           role: MessageRole.assistant,
           content: answer,
           ...(citations.length ? { citations: toCitationJson(citations) } : {}),
-          ...(queries.length || tools.length
-            ? { trace: { queries, ...(tools.length ? { tools } : {}) } }
-            : {}),
+          ...(trace ? { trace } : {}),
+          ...(usage.elapsedMs === undefined ? {} : { elapsedMs: usage.elapsedMs }),
+          ...(usage.totalTokens === undefined ? {} : { totalTokens: usage.totalTokens }),
+          ...(usage.firstTokenMs === undefined ? {} : { firstTokenMs: usage.firstTokenMs }),
         },
       ]);
       this.writeSse(res, JSON.stringify({ conversationId: id }));
@@ -508,7 +611,18 @@ export class ChatService {
       ? await this.prisma.chatMessage.findMany({
           where: { conversationId: turn.conversationId },
           orderBy: { sort: 'asc' },
-          select: { role: true, content: true, citations: true, trace: true },
+          select: {
+            role: true,
+            content: true,
+            citations: true,
+            trace: true,
+            createdAt: true,
+            elapsedMs: true,
+            totalTokens: true,
+            firstTokenMs: true,
+            reaction: true,
+            feedback: true,
+          },
         })
       : [];
     const rows = toMessageRows(history, previous);
@@ -592,12 +706,14 @@ function toMessageRows(
   return history.map((message, sort) => {
     const citations = carriedCitations(previous[sort], message);
     const trace = carriedTrace(previous[sort], message);
+    const kept = carriedStats(previous[sort], message);
     return {
       role: message.role,
       content: message.content,
       sort,
       ...(citations ? { citations } : {}),
       ...(trace ? { trace } : {}),
+      ...kept,
     };
   });
 }
@@ -625,9 +741,20 @@ function carriedTrace(
   }
   const trace = readTrace(prior.trace);
   if (!trace) return undefined;
+  return traceBody(trace.queries, trace.tools, trace.thinking);
+}
+
+function messageTrace(queries: string[], tools: string[], thinking: string) {
+  const text = thinking.trim();
+  if (!queries.length && !tools.length && !text) return undefined;
+  return traceBody(queries, tools, text);
+}
+
+function traceBody(queries: string[], tools: string[] | undefined, thinking: string | undefined) {
   return {
-    queries: trace.queries,
-    ...(trace.tools?.length ? { tools: trace.tools } : {}),
+    queries,
+    ...(tools?.length ? { tools } : {}),
+    ...(thinking ? { thinking } : {}),
   };
 }
 
@@ -667,16 +794,58 @@ function toDetail(row: DetailRow): ConversationDetailView {
   return {
     ...summary,
     systemPrompt: row.systemPrompt,
+    tools: configuredTools(row),
+    knowledgeIds: row.knowledgeIds ?? [],
     messages: row.messages.map((message) => {
       const citations = readCitations(message.citations);
       const trace = readTrace(message.trace);
       return {
+        id: message.id,
         role: message.role,
         content: message.content,
         ...(citations ? { citations } : {}),
         ...(trace ? { trace } : {}),
+        ...(message.createdAt instanceof Date
+          ? { createdAt: message.createdAt.toISOString() }
+          : {}),
+        ...(typeof message.elapsedMs === 'number' ? { elapsedMs: message.elapsedMs } : {}),
+        ...(typeof message.totalTokens === 'number'
+          ? { totalTokens: message.totalTokens }
+          : {}),
+        ...(typeof message.firstTokenMs === 'number'
+          ? { firstTokenMs: message.firstTokenMs }
+          : {}),
+        ...(message.reaction ? { reaction: message.reaction } : {}),
+        ...(message.feedback ? { feedback: message.feedback } : {}),
       };
     }),
+  };
+}
+
+/** 对话上挂着的工具。调试看草稿，正式问答看已发布。没有智能体时按检索处理。 */
+function configuredTools(row: DetailRow): string[] {
+  if (!row.agent) return publishedToolNames(undefined);
+  const names = row.debug ? row.agent.tools : row.agent.publishedTools;
+  return publishedToolNames(names);
+}
+
+/** 重写整段历史时，把已经存过的时间和评价留在原文对得上的那一条上。 */
+function carriedStats(prior: PriorMessage | undefined, message: StoredMessage) {
+  const same =
+    prior !== undefined &&
+    prior.role === message.role &&
+    prior.content === message.content;
+  const elapsedMs = message.elapsedMs ?? (same ? prior?.elapsedMs ?? undefined : undefined);
+  const totalTokens = message.totalTokens ?? (same ? prior?.totalTokens ?? undefined : undefined);
+  const firstTokenMs =
+    message.firstTokenMs ?? (same ? prior?.firstTokenMs ?? undefined : undefined);
+  return {
+    ...(same && prior?.createdAt instanceof Date ? { createdAt: prior.createdAt } : {}),
+    ...(typeof elapsedMs === 'number' ? { elapsedMs } : {}),
+    ...(typeof totalTokens === 'number' ? { totalTokens } : {}),
+    ...(typeof firstTokenMs === 'number' ? { firstTokenMs } : {}),
+    ...(same && prior?.reaction ? { reaction: prior.reaction } : {}),
+    ...(same && prior?.feedback ? { feedback: prior.feedback } : {}),
   };
 }
 
@@ -712,7 +881,7 @@ function readCitations(
 
 function readTrace(
   value: Prisma.JsonValue | null,
-): { queries: string[]; tools?: string[] } | undefined {
+): { queries: string[]; tools?: string[]; thinking?: string } | undefined {
   if (!isRecord(value)) return undefined;
   const queries = Array.isArray(value.queries)
     ? value.queries.filter(
@@ -724,8 +893,13 @@ function readTrace(
         (item): item is string => item === 'search_kb' || item === 'clock',
       )
     : [];
-  if (!queries.length && !tools.length) return undefined;
-  return tools.length ? { queries, tools } : { queries };
+  const thinking = typeof value.thinking === 'string' ? value.thinking.trim() : '';
+  if (!queries.length && !tools.length && !thinking) return undefined;
+  return {
+    queries,
+    ...(tools.length ? { tools } : {}),
+    ...(thinking ? { thinking } : {}),
+  };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

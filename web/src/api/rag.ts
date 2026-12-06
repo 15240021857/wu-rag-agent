@@ -302,6 +302,18 @@ export function deleteConversation(id: string) {
   return http<null>({ url: `/rag/conversations/${id}`, method: 'DELETE' })
 }
 
+/** 点赞或点踩。reaction 传 null 表示取消，feedback 可以是空字符串。 */
+export function sendMessageFeedback(
+  id: string,
+  body: { reaction: 'UP' | 'DOWN' | null; feedback?: string },
+) {
+  return http<{ id: string; reaction: 'UP' | 'DOWN' | null; feedback: string }>({
+    url: `/rag/messages/${id}/feedback`,
+    method: 'PATCH',
+    data: body,
+  })
+}
+
 export async function sendChat(data: ChatPayload, onEvent: (event: ChatStreamEvent) => void, signal?: AbortSignal) {
   let response: Response
   try {
@@ -382,6 +394,11 @@ function readBlock(block: string): ChatStreamEvent | undefined {
   }
   if (!isRecord(parsed)) return undefined
   if (typeof parsed.error === 'string') return { kind: 'error', message: parsed.error }
+  const usage = readUsage(parsed.usage)
+  if (usage) return usage
+  if (typeof parsed.thinking === 'string' && parsed.thinking) {
+    return { kind: 'thinking', text: parsed.thinking }
+  }
   const step = readStep(parsed.step)
   if (step) return step
   const citations = readCitations(parsed.citations)
@@ -396,12 +413,37 @@ function readStep(value: unknown): Extract<ChatStreamEvent, { kind: 'step' }> | 
   if (typeof value.name !== 'string' || !value.name) return undefined
   if (value.status !== 'start' && value.status !== 'end') return undefined
   const query = typeof value.query === 'string' ? value.query : undefined
+  const result = typeof value.result === 'string' ? value.result : undefined
+  const kbIds = Array.isArray(value.kbIds)
+    ? value.kbIds.filter((item): item is string => typeof item === 'string' && item.length > 0)
+    : []
   return {
     kind: 'step',
     name: value.name,
     status: value.status,
     ...(query ? { query } : {}),
+    ...(result ? { result } : {}),
+    ...(kbIds.length ? { kbIds } : {}),
   }
+}
+
+function readUsage(value: unknown): Extract<ChatStreamEvent, { kind: 'usage' }> | undefined {
+  if (!isRecord(value)) return undefined
+  const elapsedMs = readCount(value.elapsedMs)
+  const totalTokens = readCount(value.totalTokens)
+  const firstTokenMs = readCount(value.firstTokenMs)
+  if (elapsedMs === undefined && totalTokens === undefined && firstTokenMs === undefined) return undefined
+  return {
+    kind: 'usage',
+    ...(elapsedMs === undefined ? {} : { elapsedMs }),
+    ...(totalTokens === undefined ? {} : { totalTokens }),
+    ...(firstTokenMs === undefined ? {} : { firstTokenMs }),
+  }
+}
+
+function readCount(value: unknown) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return undefined
+  return Math.round(value)
 }
 
 function readCitations(value: unknown): Citation[] | undefined {

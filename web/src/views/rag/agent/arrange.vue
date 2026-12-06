@@ -9,10 +9,11 @@ import { message } from 'ant-design-vue'
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
-const DEFAULT_PROMPT = `- 你是企业知识库助手。根据资料回答，资料没有的兜底回答在资料中没找到相关内容，
-- 回答里用资料编号标注依据。
-- 如果提问有不明确的地方，要先引导用户补充信息，禁止乱回答，禁止编造信息。
-- 只回答用户提问的这个归属者的文件内容，不要透露不属于这个归属者的内容。注意其他归属者的隐私。`
+const DEFAULT_PROMPT = `- 你是企业知识库助手。根据资料回答，资料没有的兜底回答在资料中没找到相关内容
+- 回答里用资料编号标注依据
+- 回答要言简意赅，兼具准确、温暖、力量
+- 如果提问有不明确的地方，要先引导用户补充信息，禁止乱回答，禁止编造信息
+- 在查具体某人或某物的文件内容时只返回他的归属文件内容。`
 
 const TOOLS = [
   { value: 'search_kb', label: '知识库检索' },

@@ -17,10 +17,11 @@ import { knowledgeAccessWhere } from '../knowledge-access.js';
 import { AgentDraftDto, AgentQueryDto, AgentView } from './dto/agent.dto.js';
 
 /** 新建智能体时带上的提示词，和现有问答页保持同一条规则。 */
-export const DEFAULT_AGENT_PROMPT = `- 你是企业知识库助手。根据资料回答，资料没有的兜底回答在资料中没找到相关内容，
-- 回答里用资料编号标注依据。
-- 如果提问有不明确的地方，要先引导用户补充信息，禁止乱回答，禁止编造信息。
-- 只回答用户提问的这个归属者的文件内容，不要透露不属于这个归属者的内容。注意其他归属者的隐私。`;
+export const DEFAULT_AGENT_PROMPT = `- 你是企业知识库助手。根据资料回答，资料没有的兜底回答在资料中没找到相关内容
+- 回答里用资料编号标注依据
+- 回答要言简意赅，兼具准确、温暖、力量
+- 如果提问有不明确的地方，要先引导用户补充信息，禁止乱回答，禁止编造信息
+- 在查具体某人或某物的文件内容时只返回他的归属文件内容。`;
 
 const agentInclude = {
   owner: { select: { employeeName: true, nickname: true } },

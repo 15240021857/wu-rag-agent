@@ -90,6 +90,7 @@ model Company {
   depts Dept[]
   users User[]
   agents Agent[] @relation("CompanyAgents")
+  affairs Affair[]
   /// 本企业新对话默认使用的已发布智能体。停用或删除时清空。
   defaultAgentId String? @unique @map("default_agent_id")
   defaultAgent   Agent?  @relation("CompanyDefaultAgent", fields: [defaultAgentId], references: [id], onDelete: SetNull)
@@ -141,6 +142,8 @@ model User {
   knowledgeUsers  KnowledgeUser[]
   conversations   Conversation[]
   agents          Agent[]
+  affairApplications Affair[] @relation("AffairApplicant")
+  affairApprovals    Affair[] @relation("AffairApprover")
 
   @@map("users")
 }
@@ -338,17 +341,66 @@ model Agent {
   @@map("agents")
 }
 
+/// 用户对一条助手回答的态度。再点一次会清空。
+enum MessageReaction {
+  UP
+  DOWN
+
+  @@map("message_reaction")
+}
+
 model ChatMessage {
-  id             String       @id @default(cuid())
-  conversationId String       @map("conversation_id")
-  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  id             String            @id @default(cuid())
+  conversationId String            @map("conversation_id")
+  conversation   Conversation      @relation(fields: [conversationId], references: [id], onDelete: Cascade)
   role           MessageRole
-  content        String       @db.Text
+  content        String            @db.Text
   citations      Json?
   /// 本轮检索问句，形如 { "queries": ["..."] }。旧消息为空。
   trace          Json?
+  /// 这一轮从发问到回答结束的毫秒。旧消息为空。
+  elapsedMs      Int?              @map("elapsed_ms")
+  /// 模型回报的总 Token。供应商没回时为空。
+  totalTokens    Int?              @map("total_tokens")
+  /// 从发问到第一段正文的毫秒。没测到时为空。
+  firstTokenMs   Int?              @map("first_token_ms")
+  reaction       MessageReaction?
+  /// 点赞或点踩时选填的反馈。
+  feedback       String?           @db.Text
   sort           Int
-  createdAt      DateTime     @default(now()) @map("created_at")
+  createdAt      DateTime          @default(now()) @map("created_at")
 
   @@map("chat_messages")
+}
+
+/// 审批中可以改、可以批。已通过留档。已驳回后本人可以改完再交。
+enum AffairStatus {
+  PENDING
+  APPROVED
+  REJECTED
+
+  @@map("affair_status")
+}
+
+/// 请假、用印共用一张表。类型专有的字段放在 detail，种类由代码里的登记表决定。
+model Affair {
+  id          String       @id @default(cuid())
+  companyId   String       @map("company_id")
+  company     Company      @relation(fields: [companyId], references: [id])
+  type        String
+  title       String
+  summary     String       @default("")
+  status      AffairStatus @default(PENDING)
+  applicantId String       @map("applicant_id")
+  applicant   User         @relation("AffairApplicant", fields: [applicantId], references: [id])
+  approverId  String       @map("approver_id")
+  approver    User         @relation("AffairApprover", fields: [approverId], references: [id])
+  detail      Json
+  createdAt   DateTime     @default(now()) @map("created_at")
+  updatedAt   DateTime     @updatedAt @map("updated_at")
+
+  @@index([companyId, type, status])
+  @@index([approverId, status])
+  @@index([applicantId])
+  @@map("affairs")
 }

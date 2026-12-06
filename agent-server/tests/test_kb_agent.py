@@ -1,5 +1,6 @@
 import asyncio
 import json
+import threading
 from datetime import datetime, timezone
 
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
@@ -8,14 +9,28 @@ from langchain_core.messages import AIMessage
 from rag_server.agent.kb_agent import (
     SEARCH_LIMIT_TEXT,
     AgentMessage,
+    SearchLedger,
     current_time_text,
     is_small_talk,
     recent_messages,
     run_search,
     stream_kb_agent,
+    trace_config,
 )
 from rag_server.rag.search import format_sources, hybrid_search, kb_filter, keep_relevant
 from pymilvus.exceptions import MilvusException
+
+
+def test_trace_config_names_kb_and_tools() -> None:
+    """知识库 id 和工具名进 metadata，工具名同时进 tags。"""
+    config = trace_config(["kb-1", "kb-2"], ["search_kb", "clock"])
+
+    assert config["run_name"] == "kb_agent"
+    assert config["tags"] == ["kb-agent", "search_kb", "clock"]
+    assert config["metadata"] == {
+        "kb_ids": ["kb-1", "kb-2"],
+        "tools": ["search_kb", "clock"],
+    }
 
 
 def test_format_sources_keeps_rerank_score() -> None:
@@ -233,6 +248,84 @@ def test_stream_keeps_one_citation_when_the_same_chunk_is_found_twice() -> None:
     assert any(item.get("text") == "答案 [1]" for item in payloads)
 
 
+def test_ledger_caps_searches_that_start_together() -> None:
+    ledger = SearchLedger()
+    barrier = threading.Barrier(3)
+    seen: list[str] = []
+
+    def search(query: str, kb_ids: list[str]):
+        del kb_ids
+        seen.append(query)
+        return [_hit(query, "doc-1")]
+
+    def worker(query: str) -> None:
+        barrier.wait()
+        ledger.run(query, search, ["kb1"])
+
+    threads = [threading.Thread(target=worker, args=(query,)) for query in ("甲", "乙", "丙")]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert len(seen) == 2
+    assert ledger.count == 2
+    assert [item["content"] for item in ledger.citations] == seen
+    assert [item["chunkIndex"] for item in ledger.citations] == [0, 1]
+
+
+def test_parallel_search_calls_in_one_step_do_not_crash() -> None:
+    seen: list[str] = []
+
+    def search(query: str, kb_ids: list[str]):
+        del kb_ids
+        seen.append(query)
+        return [_hit(query, "doc-1")]
+
+    model = _ToolModel(
+        messages=iter(
+            [
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "name": "search_kb",
+                            "args": {"query": "哪些人有agent项目经历"},
+                            "id": "c1",
+                            "type": "tool_call",
+                        },
+                        {
+                            "name": "search_kb",
+                            "args": {"query": "员工的agent项目经历"},
+                            "id": "c2",
+                            "type": "tool_call",
+                        },
+                        {
+                            "name": "search_kb",
+                            "args": {"query": "再查一次项目经历"},
+                            "id": "c3",
+                            "type": "tool_call",
+                        },
+                    ],
+                ),
+                AIMessage(content="根据资料，有两人有 agent 项目经历 [1][2]。"),
+            ]
+        )
+    )
+
+    lines = asyncio.run(
+        _collect(model, search, "哪些人有agent项目经历", ["search_kb"])
+    )
+    payloads = _payloads(lines)
+    citations = [item["citations"] for item in payloads if "citations" in item]
+
+    assert len(seen) == 2
+    assert not any("error" in item for item in payloads)
+    assert len(citations[-1]) == 2
+    assert [item["chunkIndex"] for item in citations[-1]] == [0, 1]
+    assert any(item.get("text") == "根据资料，有两人有 agent 项目经历 [1][2]。" for item in payloads)
+
+
 def test_small_talk_does_not_include_a_real_question() -> None:
     assert is_small_talk("你好")
     assert is_small_talk("Hello!")
@@ -297,6 +390,7 @@ def test_clock_question_calls_clock_and_does_not_search() -> None:
 
     assert any(item.get("text") == "现在是北京时间。" for item in payloads)
     assert any(item.get("step", {}).get("name") == "clock" for item in payloads)
+    assert any(isinstance(item.get("usage", {}).get("elapsedMs"), int) for item in payloads)
     assert not any("error" in item for item in payloads)
 
 

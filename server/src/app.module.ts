@@ -4,6 +4,7 @@ import { PrismaModule } from './common/prisma/prisma.module.js';
 import { configuration } from './config/configuration.js';
 import { HealthModule } from './health/health.module.js';
 import { AuthModule } from './modules/auth/auth.module.js';
+import { AffairModule } from './modules/affair/affair.module.js';
 import { RagModule } from './modules/rag/rag.module.js';
 import { SystemModule } from './modules/system/system.module.js';
 
@@ -17,6 +18,7 @@ import { SystemModule } from './modules/system/system.module.js';
     HealthModule,
     AuthModule,
     SystemModule,
+    AffairModule,
     RagModule,
   ],
 })

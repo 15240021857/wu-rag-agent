@@ -54,6 +54,10 @@ services:
       MINERU_API_KEY: ${MINERU_API_KEY:-}
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
       DEEPSEEK_BASE_URL: ${DEEPSEEK_BASE_URL:-}
+      # 默认关闭。打开后问句和检索片段会上传到 LangSmith。
+      LANGSMITH_TRACING: ${LANGSMITH_TRACING:-false}
+      LANGSMITH_API_KEY: ${LANGSMITH_API_KEY:-}
+      LANGSMITH_PROJECT: ${LANGSMITH_PROJECT:-wu-rag-agent}
       # 容器里的 127.0.0.1 是它自己。ECS 部署文件会把同一网络里的 Milvus 地址写进 .env。
       MILVUS_URI: ${MILVUS_URI:-http://127.0.0.1:19530}
     ports:

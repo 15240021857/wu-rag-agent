@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { deleteConversation, fetchChatAgents, fetchConversation, fetchConversations, sendChat } from '@/api/rag'
+import { deleteConversation, fetchChatAgents, fetchConversation, fetchConversations, sendChat, sendMessageFeedback } from '@/api/rag'
 import ChatAnswer from '@/components/rag/ChatAnswer.vue'
 import { clauseBody, leadingHeadings } from '@/components/rag/renderAnswer'
-import { buildTraceSpans, TRACE_LABEL, TRACE_LAYER, traceSchema, type TraceSpan } from '@/views/rag/chat/trace'
-import type { ChatAgentOption, ChatMessage, Citation, ConversationSummary } from '@/types/rag'
-import { formatDateTime } from '@/utils/format'
+import TracePane from '@/views/rag/chat/TracePane.vue'
+import { buildTraceSpans, TRACE_LABEL, type TraceSpan } from '@/views/rag/chat/trace'
+import type { ChatAgentOption, ChatMessage, Citation, ConversationSummary, LiveCall } from '@/types/rag'
+import { formatDateTime, formatMessageTime } from '@/utils/format'
 import { DeleteOutlined, FilePdfOutlined, FileTextOutlined } from '@ant-design/icons-vue'
 import { message, Modal } from 'ant-design-vue'
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
@@ -30,9 +31,14 @@ const activeCite = ref<Citation | null>(null)
 const citeNo = ref(0)
 const tab = ref<'chat' | 'trace'>('chat')
 const traceId = ref('')
-const detailTab = ref<'overview' | 'args' | 'result' | 'schema' | 'timing'>('overview')
 const systemPrompt = ref('')
 const knowledgeName = ref('')
+const knowledgeIds = ref<string[]>([])
+const configuredTools = ref<string[]>([])
+const feedbackOpen = ref(false)
+const feedbackDraft = ref('')
+const feedbackReaction = ref<'UP' | 'DOWN'>('UP')
+const feedbackMessage = ref<ChatMessage | null>(null)
 
 /** 从智能体管理点「问答」会带上 agentId，此时选择器锁定，历史只显示这个智能体。 */
 const routeAgentId = computed(() =>
@@ -58,6 +64,7 @@ const traceSpans = computed(() =>
   buildTraceSpans({
     systemPrompt: systemPrompt.value,
     knowledgeName: knowledgeName.value,
+    knowledgeIds: knowledgeIds.value,
     messages: messages.value,
   }),
 )
@@ -71,6 +78,8 @@ if (props.variant === 'page') {
       messages.value = []
       systemPrompt.value = ''
       knowledgeName.value = ''
+      knowledgeIds.value = []
+      configuredTools.value = []
       resetTrace()
       await loadConversations()
       applySelection()
@@ -129,6 +138,8 @@ async function openConversation(id: string) {
   selectedAgentId.value = detail.agentId
   systemPrompt.value = detail.systemPrompt
   knowledgeName.value = detail.knowledgeName
+  knowledgeIds.value = detail.knowledgeIds ?? []
+  configuredTools.value = detail.tools ?? []
   messages.value = detail.messages.map(toViewMessage)
   resetTrace()
   await scrollBottom()
@@ -140,6 +151,8 @@ function createBlank() {
   draft.value = ''
   systemPrompt.value = ''
   knowledgeName.value = ''
+  knowledgeIds.value = []
+  configuredTools.value = []
   resetTrace()
   applySelection()
 }
@@ -147,16 +160,23 @@ function createBlank() {
 function resetTrace() {
   tab.value = 'chat'
   traceId.value = ''
-  detailTab.value = 'overview'
 }
 
 function toViewMessage(message: ChatMessage): ChatMessage {
   return {
+    id: message.id,
     role: message.role,
     content: message.content,
     citations: message.citations,
     queries: message.trace?.queries,
     trace: message.trace,
+    thinking: message.thinking || message.trace?.thinking,
+    createdAt: message.createdAt,
+    elapsedMs: message.elapsedMs,
+    totalTokens: message.totalTokens,
+    firstTokenMs: message.firstTokenMs,
+    reaction: message.reaction,
+    feedback: message.feedback,
   }
 }
 
@@ -164,12 +184,10 @@ function openTrace(index: number) {
   tab.value = 'trace'
   const target = traceSpans.value.find((span) => span.id === `${index - 1}-assistant`)
   traceId.value = target?.id ?? traceSpans.value.at(-1)?.id ?? ''
-  detailTab.value = 'overview'
 }
 
 function pickTrace(span: TraceSpan) {
   traceId.value = span.id
-  detailTab.value = 'overview'
 }
 
 function closeTrace() {
@@ -214,10 +232,23 @@ async function send() {
       },
       (event) => {
         if (event.kind === 'step') {
-          if (event.status === 'start' && event.name === 'clock') addClock()
-          if (event.status === 'start' && event.query) addStep(event.query)
-          if (event.status === 'end') setSearching(false)
+          applyStep(event)
           void scrollBottom()
+          return
+        }
+        if (event.kind === 'thinking') {
+          const last = messages.value.at(-1)
+          if (last?.role === 'assistant') {
+            patchAssistant({ thinking: `${last.thinking ?? ''}${event.text}` })
+          }
+          return
+        }
+        if (event.kind === 'usage') {
+          patchAssistant({
+            ...(event.elapsedMs === undefined ? {} : { elapsedMs: event.elapsedMs }),
+            ...(event.totalTokens === undefined ? {} : { totalTokens: event.totalTokens }),
+            ...(event.firstTokenMs === undefined ? {} : { firstTokenMs: event.firstTokenMs }),
+          })
           return
         }
         if (event.kind === 'citations') {
@@ -233,7 +264,10 @@ async function send() {
         }
         if (event.kind === 'error') {
           message.error(event.message)
-          if (!started) failedBeforeText = true
+          failRunningCall(event.message)
+          const last = messages.value.at(-1)
+          if (!started && !last?.calls?.length) failedBeforeText = true
+          void scrollBottom()
           return
         }
         if (event.kind === 'conversation') {
@@ -252,16 +286,13 @@ async function send() {
       const detail = await fetchConversation(savedId)
       systemPrompt.value = detail.systemPrompt
       knowledgeName.value = detail.knowledgeName
+      knowledgeIds.value = detail.knowledgeIds ?? []
+      configuredTools.value = detail.tools ?? []
       const saved = detail.messages.map(toViewMessage)
-      messages.value = messages.value.map((item, index) => {
-        const next = saved[index]
-        if (!next || item.role !== 'assistant') return item
-        return {
-          ...item,
-          queries: next.queries ?? item.queries,
-          citations: item.citations ?? next.citations,
-          trace: next.trace,
-        }
+      messages.value = saved.map((next, index) => {
+        const local = messages.value[index]
+        if (next.role !== 'assistant' || !local?.calls?.length) return next
+        return { ...next, calls: local.calls }
       })
     }
     await scrollBottom()
@@ -283,38 +314,104 @@ function appendAnswer(text: string) {
   messages.value = next
 }
 
-function addClock() {
+function patchAssistant(partial: Partial<ChatMessage>) {
   const next = messages.value.slice()
   const last = next[next.length - 1]
   if (!last || last.role !== 'assistant') return
-  const steps = last.steps ?? []
-  if (steps.includes('clock')) return
-  next[next.length - 1] = { ...last, steps: [...steps, 'clock'] }
+  next[next.length - 1] = { ...last, ...partial }
   messages.value = next
 }
 
-function addStep(query: string) {
-  const next = messages.value.slice()
-  const last = next[next.length - 1]
+/** 按 SSE 追加或结束一次调用。这些行只留在当前页面。 */
+function applyStep(event: {
+  name: string
+  status: 'start' | 'end'
+  query?: string
+  result?: string
+  kbIds?: string[]
+}) {
+  const last = messages.value.at(-1)
   if (!last || last.role !== 'assistant') return
-  const steps = last.steps ?? []
-  const queries = last.queries ?? []
-  if (steps.at(-1) === query) return
-  next[next.length - 1] = {
-    ...last,
-    searching: true,
-    steps: [...steps, query],
-    queries: [...queries, query],
+  const calls = [...(last.calls ?? [])]
+  const name = event.name === 'clock' ? 'clock' : event.name === 'retrieve' ? 'search_kb' : event.name
+  if (event.status === 'start') {
+    calls.push({
+      id: `${calls.length}-${name}`,
+      name,
+      status: 'running',
+      ...(event.query ? { query: event.query } : {}),
+      args: name === 'clock'
+        ? '{}'
+        : JSON.stringify(
+            {
+              ...(event.query ? { query: event.query } : {}),
+              ...(event.kbIds?.length ? { kb_ids: event.kbIds } : {}),
+            },
+            null,
+            2,
+          ),
+      result: '',
+      error: '',
+    })
+    patchAssistant({ calls })
+    return
   }
-  messages.value = next
+  const running = [...calls].reverse().find((item) => item.name === name && item.status === 'running')
+  if (!running) return
+  const updated: LiveCall = {
+    ...running,
+    status: 'done',
+    ...(event.result ? { result: event.result } : {}),
+  }
+  patchAssistant({ calls: calls.map((item) => (item.id === running.id ? updated : item)) })
 }
 
-function setSearching(searching: boolean) {
-  const next = messages.value.slice()
-  const last = next[next.length - 1]
-  if (!last || last.role !== 'assistant') return
-  next[next.length - 1] = { ...last, searching }
-  messages.value = next
+function failRunningCall(error: string) {
+  const last = messages.value.at(-1)
+  if (!last?.calls?.length) return
+  const running = [...last.calls].reverse().find((item) => item.status === 'running')
+  if (!running) return
+  patchAssistant({
+    calls: last.calls.map((item) =>
+      item.id === running.id ? { ...item, status: 'failed', error } : item,
+    ),
+  })
+}
+
+async function copyText(text: string) {
+  try {
+    await navigator.clipboard.writeText(text)
+    message.success('已复制')
+  } catch {
+    message.error('复制失败')
+  }
+}
+
+function onReact(item: ChatMessage, reaction: 'UP' | 'DOWN') {
+  if (!item.id) return
+  if (item.reaction === reaction) {
+    void saveFeedback(item, null, '')
+    return
+  }
+  feedbackMessage.value = item
+  feedbackReaction.value = reaction
+  feedbackDraft.value = item.feedback ?? ''
+  feedbackOpen.value = true
+}
+
+async function submitFeedback() {
+  const item = feedbackMessage.value
+  if (!item) return
+  await saveFeedback(item, feedbackReaction.value, feedbackDraft.value)
+  feedbackOpen.value = false
+}
+
+async function saveFeedback(item: ChatMessage, reaction: 'UP' | 'DOWN' | null, feedback: string) {
+  if (!item.id) return
+  const saved = await sendMessageFeedback(item.id, { reaction, feedback })
+  messages.value = messages.value.map((row) =>
+    row.id === item.id ? { ...row, reaction: saved.reaction, feedback: saved.feedback } : row,
+  )
 }
 
 function setCitations(citations: Citation[]) {
@@ -424,17 +521,28 @@ onMounted(async () => {
             v-if="item.role === 'assistant'"
             :content="item.content"
             :citations="item.citations"
-            :steps="item.steps"
-            :searching="item.searching"
+            :calls="item.calls"
             :pending="asking && index === messages.length - 1 && !item.content"
+            :message-id="item.id"
+            :created-at="item.createdAt"
+            :elapsed-ms="item.elapsedMs"
+            :total-tokens="item.totalTokens"
+            :reaction="item.reaction"
             @open="openCite"
             @trace="openTrace(index)"
+            @react="onReact(item, $event)"
           />
-          <div v-else class="bubble">{{ item.content }}</div>
+          <div v-else class="user-block">
+            <div class="bubble">{{ item.content }}</div>
+            <div v-if="item.createdAt" class="user-meta">
+              <span>{{ formatMessageTime(item.createdAt) }}</span>
+              <button type="button" @click="copyText(item.content)">复制</button>
+            </div>
+          </div>
         </div>
       </div>
       <div v-show="tab === 'trace'" class="trace-board" :class="{ 'is-empty': !traceSpans.length }">
-        <a-empty v-if="!traceSpans.length" description="发出问题后，这里按系统、用户、上下文、工具、助手展开每一轮" />
+        <a-empty v-if="!traceSpans.length" description="发出问题后，这里展开每一轮实际发生的步骤" />
         <template v-else>
           <aside class="trace-list">
             <template v-for="(span, spanIndex) in traceSpans" :key="span.id">
@@ -450,37 +558,12 @@ onMounted(async () => {
               </button>
             </template>
           </aside>
-          <section v-if="selectedSpan" class="trace-detail">
-            <header class="trace-detail-head">
-              <span class="trace-type" :class="selectedSpan.type">{{ TRACE_LABEL[selectedSpan.type] }}</span>
-              <strong>第 {{ selectedSpan.turn }} 轮 · 第 {{ selectedSpan.step }} 步</strong>
-              <span class="trace-detail-title">{{ selectedSpan.title }}</span>
-              <button type="button" class="trace-close" @click="closeTrace">×</button>
-            </header>
-            <div class="trace-tabs">
-              <button type="button" :class="{ 'is-on': detailTab === 'overview' }" @click="detailTab = 'overview'">概述</button>
-              <button type="button" :class="{ 'is-on': detailTab === 'args' }" @click="detailTab = 'args'">参数</button>
-              <button type="button" :class="{ 'is-on': detailTab === 'result' }" @click="detailTab = 'result'">结果</button>
-              <button type="button" :class="{ 'is-on': detailTab === 'schema' }" @click="detailTab = 'schema'">Schema</button>
-              <button type="button" :class="{ 'is-on': detailTab === 'timing' }" @click="detailTab = 'timing'">计时</button>
-            </div>
-            <div class="trace-pane">
-              <dl v-if="detailTab === 'overview'" class="trace-fields">
-                <div><dt>层级</dt><dd>{{ TRACE_LAYER[selectedSpan.type] }}</dd></div>
-                <div><dt>状态</dt><dd>已完成</dd></div>
-                <div v-if="selectedSpan.tool"><dt>调用工具</dt><dd>{{ selectedSpan.tool }}</dd></div>
-                <div v-if="selectedSpan.kb"><dt>知识库</dt><dd>{{ selectedSpan.kb }}</dd></div>
-              </dl>
-              <pre v-else-if="detailTab === 'args'">{{ selectedSpan.args }}</pre>
-              <pre v-else-if="detailTab === 'result'">{{ selectedSpan.output }}</pre>
-              <pre v-else-if="detailTab === 'schema'">{{ traceSchema(selectedSpan) }}</pre>
-              <dl v-else class="trace-fields">
-                <div><dt>开始时间</dt><dd>暂无</dd></div>
-                <div><dt>时长</dt><dd>暂无</dd></div>
-                <div><dt>Token</dt><dd>暂无</dd></div>
-              </dl>
-            </div>
-          </section>
+          <TracePane
+            v-if="selectedSpan"
+            :span="selectedSpan"
+            :tools="configuredTools"
+            @close="closeTrace"
+          />
           <section v-else class="trace-detail is-blank">选择左侧一条轨迹</section>
         </template>
       </div>
@@ -518,6 +601,14 @@ onMounted(async () => {
         <article class="origin-text">{{ citeText }}</article>
       </div>
     </a-drawer>
+    <a-modal v-model:open="feedbackOpen" title="反馈" ok-text="提交" cancel-text="取消" @ok="submitFeedback">
+      <a-textarea
+        v-model:value="feedbackDraft"
+        :rows="4"
+        :maxlength="500"
+        placeholder="选填，说说这次回答哪里有用或不对"
+      />
+    </a-modal>
   </div>
 </template>
 
@@ -858,12 +949,39 @@ onMounted(async () => {
   }
 }
 
-.bubble {
+.user-block {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  /* 宽度上限只放在这一层。气泡再写百分比会相对本层再缩一次，短句会被时间行挤窄。 */
   max-width: min(72%, 520px);
+}
+
+.user-meta {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin-top: 4px;
+  color: #8b93a7;
+  font-size: 12px;
+
+  button {
+    padding: 0;
+    color: #5c657a;
+    font: inherit;
+    background: transparent;
+    border: 0;
+    cursor: pointer;
+  }
+}
+
+.bubble {
+  width: fit-content;
+  max-width: 100%;
   padding: 10px 14px;
   color: #fff;
   white-space: pre-wrap;
-  word-break: break-word;
+  overflow-wrap: break-word;
   background: #178f62;
   border-radius: 14px 14px 4px 14px;
   box-shadow: 0 6px 16px rgba(23, 143, 98, 0.16);

@@ -11,12 +11,22 @@ export interface TraceSpan {
   title: string
   input: string
   output: string
-  /** 参数页展示的文本。工具调用用 JSON，其余用输入原文。 */
+  /** 工具参数。检索是问句，当前时间是空对象。 */
   args: string
-  /** 只有工具项才有。没有调用时是「无」。 */
   tool?: string
-  /** 实际检索的知识库名称。没检索时不填。 */
+  /** 这一轮实际检索的知识库名称。 */
   kb?: string
+  /** 这次检索过滤用的知识库 id。 */
+  kbIds?: string[]
+  /** 模型这一轮的思考。没有就不显示。 */
+  thinking?: string
+  /** 助手回答上记下的用量。没有就不显示。 */
+  elapsedMs?: number
+  totalTokens?: number
+  firstTokenMs?: number
+  startedAt?: string
+  /** 这一轮真正调用过的工具名。 */
+  toolsUsed?: string[]
 }
 
 export const TRACE_LABEL: Record<TraceType, string> = {
@@ -35,28 +45,37 @@ export const TRACE_LAYER: Record<TraceType, string> = {
   tool: '工具调用',
 }
 
-/** 右侧 Schema 页的说明。没有真实的工具定义文件，只写这条轨迹是什么。 */
-export function traceSchema(span: TraceSpan) {
-  if (span.type === 'tool' && span.tool === 'clock 当前时间') {
-    return 'clock\n用户问当前日期或钟点时调用。返回北京时间，不查知识库。'
-  }
-  if (span.type === 'tool' && span.tool === 'search_kb 知识库检索') {
-    return 'search_kb\n当问题需要知识库资料才能回答时调用。query 是不依赖上文也能检索的完整问句。'
-  }
-  if (span.type === 'tool') return '本轮没有工具调用。'
-  if (span.type === 'system') return '装入本轮的系统提示词，告诉模型该怎么回答。'
-  if (span.type === 'user') return '用户这一轮发出的问题。'
-  if (span.type === 'context') return '这一轮之前、实际带给模型的近几条历史。最多 5 条。'
-  return '模型根据系统提示、用户问题和工具结果生成的回答。思考过程尚未记录。'
+/** 系统页「工具」tab 的说明。这是定义，不是某一次调用。 */
+export const TOOL_CATALOG: Record<string, { label: string; detail: string }> = {
+  search_kb: {
+    label: 'search_kb 知识库检索',
+    detail:
+      '答案在企业文档里才调用。query 是不依赖上文也能检索的完整问句。\n\n{\n  "type": "object",\n  "properties": {\n    "query": { "type": "string" }\n  },\n  "required": ["query"]\n}',
+  },
+  clock: {
+    label: 'clock 当前时间',
+    detail: '用户要现在的日期或钟点才调用。无参数。',
+  },
+}
+
+export function toolCatalog(names: string[]) {
+  return names
+    .filter((name) => TOOL_CATALOG[name])
+    .map((name) => ({ name, ...TOOL_CATALOG[name] }))
+}
+
+export function toolSchema(name: string) {
+  return TOOL_CATALOG[name]?.detail ?? ''
 }
 
 /** 交给模型的消息上限。当前用户消息占 1 条，上下文最多再带 5 条。 */
 const MAX_SENT = 6
 
-/** 把一轮问答拆成系统、用户、上下文、工具、助手。id 用用户消息下标，方便从回答跳过来。 */
+/** 把一轮问答拆成系统、用户、上下文、工具、助手。没发生的步骤不出现。 */
 export function buildTraceSpans(input: {
   systemPrompt: string
   knowledgeName: string
+  knowledgeIds: string[]
   messages: ChatMessage[]
 }): TraceSpan[] {
   const spans: TraceSpan[] = []
@@ -71,9 +90,6 @@ export function buildTraceSpans(input: {
     const usedClock = usedClockTool(answer)
     const base = String(index)
     const prompt = input.systemPrompt.trim() || '（没有系统提示）'
-    const contextInput = prior.length
-      ? prior.map((row) => `${row.role === 'user' ? '用户' : '助手'}：${row.content}`).join('\n\n')
-      : '这是本对话的第一轮，没有更早的消息。'
     spans.push(span({
       id: `${base}-system`,
       type: 'system',
@@ -92,24 +108,56 @@ export function buildTraceSpans(input: {
       output: '已写入本轮用户消息',
       args: item.content,
     }))
+    const contextInput = contextText(input.knowledgeIds, input.knowledgeName, prior)
     spans.push(span({
       id: `${base}-context`,
       type: 'context',
       turn,
-      title: prior.length ? `带入 ${prior.length} 条历史` : '无历史上下文',
+      title: prior.length ? `检索范围 · ${prior.length} 条历史` : '检索范围',
       input: contextInput,
-      output: prior.length ? `本轮带入 ${prior.length} 条历史消息` : '未带入历史',
+      output: prior.length ? `本轮带入 ${prior.length} 条历史消息` : '没有更早的消息',
       args: contextInput,
+      kb: input.knowledgeName || '未绑定知识库',
+      kbIds: input.knowledgeIds,
     }))
-    spans.push(toolSpan(base, turn, queries, answer, input.knowledgeName, usedClock))
+    queries.forEach((query, queryIndex) => {
+      spans.push(span({
+        id: `${base}-search-${queryIndex}`,
+        type: 'tool',
+        turn,
+        title: `search_kb ${query}`,
+        input: query,
+        output: citationText(answer) || '没有检索到资料',
+        args: JSON.stringify(
+          { query, kb_ids: input.knowledgeIds },
+          null,
+          2,
+        ),
+        tool: 'search_kb 知识库检索',
+        kb: input.knowledgeName || '未绑定知识库',
+        kbIds: input.knowledgeIds,
+      }))
+    })
+    if (usedClock) {
+      spans.push(span({
+        id: `${base}-clock`,
+        type: 'tool',
+        turn,
+        title: 'clock',
+        input: '当前时间',
+        output: '已返回北京时间',
+        args: '{}',
+        tool: 'clock 当前时间',
+      }))
+    }
+    const usedNames = [
+      ...(queries.length ? ['search_kb'] : []),
+      ...(usedClock ? ['clock'] : []),
+    ]
     const summary = [
       '系统提示已装入',
       `用户：${item.content}`,
-      queries.length
-        ? `工具结果：${citationText(answer) || '已返回'}`
-        : usedClock
-          ? '工具结果：已返回当前时间'
-          : '本轮没有工具结果',
+      usedNames.length ? `工具：${usedNames.join('、')}` : '本轮没有工具结果',
     ].join('\n')
     spans.push(span({
       id: `${base}-assistant`,
@@ -119,6 +167,12 @@ export function buildTraceSpans(input: {
       input: summary,
       output: answer.content || '（尚未生成）',
       args: summary,
+      elapsedMs: answer.elapsedMs,
+      totalTokens: answer.totalTokens,
+      firstTokenMs: answer.firstTokenMs,
+      startedAt: answer.createdAt,
+      toolsUsed: usedNames,
+      thinking: answer.thinking || answer.trace?.thinking,
     }))
   })
   const stepOfTurn = new Map<number, number>()
@@ -130,6 +184,21 @@ export function buildTraceSpans(input: {
   return spans
 }
 
+function contextText(
+  knowledgeIds: string[],
+  knowledgeName: string,
+  prior: ChatMessage[],
+) {
+  const scope = [
+    `kb_id：${knowledgeIds.length ? knowledgeIds.join('、') : '未绑定'}`,
+    `知识库：${knowledgeName || '未绑定知识库'}`,
+  ]
+  const history = prior.length
+    ? prior.map((row) => `${row.role === 'user' ? '用户' : '助手'}：${row.content}`).join('\n\n')
+    : '这是本对话的第一轮，没有更早的消息。'
+  return `${scope.join('\n')}\n\n历史消息\n${history}`
+}
+
 function span(partial: Omit<TraceSpan, 'step'> & { step?: number }): TraceSpan {
   return { step: 0, ...partial }
 }
@@ -137,59 +206,16 @@ function span(partial: Omit<TraceSpan, 'step'> & { step?: number }): TraceSpan {
 function searchQueries(answer: ChatMessage) {
   if (answer.queries?.length) return answer.queries
   if (answer.trace?.queries?.length) return answer.trace.queries
-  return (answer.steps ?? []).filter((item) => item !== 'clock')
+  return (answer.calls ?? [])
+    .map((item) => (item.name === 'search_kb' ? item.query : ''))
+    .filter((item): item is string => Boolean(item))
 }
 
 function usedClockTool(answer: ChatMessage) {
   return Boolean(
-    answer.trace?.tools?.includes('clock') || answer.steps?.includes('clock'),
+    answer.trace?.tools?.includes('clock') ||
+    answer.calls?.some((item) => item.name === 'clock'),
   )
-}
-
-function toolSpan(
-  base: string,
-  turn: number,
-  queries: string[],
-  answer: ChatMessage,
-  knowledgeName: string,
-  usedClock: boolean,
-): TraceSpan {
-  if (!queries.length && usedClock) {
-    return span({
-      id: `${base}-tool`,
-      type: 'tool',
-      turn,
-      title: 'clock',
-      input: '当前时间',
-      output: '已返回北京时间',
-      args: '{}',
-      tool: 'clock 当前时间',
-    })
-  }
-  if (!queries.length) {
-    return span({
-      id: `${base}-tool`,
-      type: 'tool',
-      turn,
-      title: '未调用工具',
-      input: '本轮没有发起工具调用',
-      output: '未调用知识库',
-      args: '{}',
-      tool: '无',
-    })
-  }
-  const args = JSON.stringify({ queries }, null, 2)
-  return span({
-    id: `${base}-tool`,
-    type: 'tool',
-    turn,
-    title: 'search_kb',
-    input: queries.join('\n'),
-    output: citationText(answer) || '没有检索到资料',
-    args,
-    tool: 'search_kb 知识库检索',
-    kb: knowledgeName || '未绑定知识库',
-  })
 }
 
 function citationText(message: ChatMessage) {

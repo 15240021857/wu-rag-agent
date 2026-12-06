@@ -39,6 +39,8 @@ describe('ChatService', () => {
       },
       chatMessage: {
         findMany: vi.fn().mockResolvedValue([]),
+        findFirst: vi.fn(),
+        update: vi.fn(),
       },
       document: {
         findMany: vi.fn().mockResolvedValue([]),
@@ -514,6 +516,125 @@ describe('ChatService', () => {
             ]),
           }),
         }),
+      }),
+    );
+  });
+
+  it('stores the model thinking on the answer trace', async () => {
+    const { prisma, service } = setup();
+    usePublishedAgent(prisma, '');
+    prisma.conversation.create.mockResolvedValue({ id: 'conv1' });
+    fetchMock.mockResolvedValue(
+      sseResponse([
+        'data: {"thinking":"库里要按简历正文查"}\n\n',
+        'data: {"text":"没找到"}\n\n',
+        'data: [DONE]\n\n',
+      ]),
+    );
+
+    await service.ask(
+      user,
+      {
+        agentId: 'a1',
+        messages: [{ role: MessageRole.user, content: '有几份简历' }],
+      },
+      fakeResponse(),
+    );
+
+    expect(prisma.conversation.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          messages: expect.objectContaining({
+            create: expect.arrayContaining([
+              expect.objectContaining({
+                content: '没找到',
+                trace: { queries: [], thinking: '库里要按简历正文查' },
+              }),
+            ]),
+          }),
+        }),
+      }),
+    );
+  });
+
+  it('stores elapsed time and tokens from the usage event', async () => {
+    const { prisma, service } = setup();
+    usePublishedAgent(prisma, '');
+    prisma.conversation.create.mockResolvedValue({ id: 'conv1' });
+    fetchMock.mockResolvedValue(
+      sseResponse([
+        'data: {"text":"好"}\n\n',
+        'data: {"usage":{"elapsedMs":1300,"totalTokens":128,"firstTokenMs":400}}\n\n',
+        'data: [DONE]\n\n',
+      ]),
+    );
+    const res = fakeResponse();
+
+    await service.ask(
+      user,
+      {
+        agentId: 'a1',
+        messages: [{ role: MessageRole.user, content: '你好' }],
+      },
+      res,
+    );
+
+    expect(res.chunks).toContain(
+      'data: {"usage":{"elapsedMs":1300,"totalTokens":128,"firstTokenMs":400}}\n\n',
+    );
+    expect(prisma.conversation.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          messages: expect.objectContaining({
+            create: expect.arrayContaining([
+              expect.objectContaining({
+                content: '好',
+                elapsedMs: 1300,
+                totalTokens: 128,
+                firstTokenMs: 400,
+              }),
+            ]),
+          }),
+        }),
+      }),
+    );
+  });
+
+  it('saves feedback only on the caller assistant message', async () => {
+    const { prisma, service } = setup();
+    prisma.chatMessage.findFirst.mockResolvedValue(null);
+    await expect(service.feedback(user, 'm1', { reaction: 'UP' })).rejects.toThrow(
+      '消息不存在',
+    );
+
+    prisma.chatMessage.findFirst.mockResolvedValue({
+      id: 'm1',
+      role: MessageRole.user,
+    });
+    await expect(service.feedback(user, 'm1', { reaction: 'UP' })).rejects.toThrow(
+      '只能评价助手回答',
+    );
+
+    prisma.chatMessage.findFirst.mockResolvedValue({
+      id: 'm1',
+      role: MessageRole.assistant,
+    });
+    prisma.chatMessage.update.mockResolvedValue({
+      id: 'm1',
+      reaction: 'UP',
+      feedback: '准',
+    });
+    await expect(
+      service.feedback(user, 'm1', { reaction: 'UP', feedback: ' 准 ' }),
+    ).resolves.toEqual({ id: 'm1', reaction: 'UP', feedback: '准' });
+    expect(prisma.chatMessage.findFirst).toHaveBeenCalledWith({
+      where: { id: 'm1', conversation: { userId: 'u1' } },
+      select: { id: true, role: true },
+    });
+    expect(prisma.chatMessage.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: 'm1' },
+        data: { reaction: 'UP', feedback: '准' },
       }),
     );
   });

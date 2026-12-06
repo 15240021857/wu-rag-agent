@@ -25,6 +25,34 @@ describe('readSse', () => {
     expect(parsed.rest).toBe('data: {"text":');
   });
 
+  it('reads thinking text and the knowledge base ids on a step', () => {
+    const parsed = readSse(
+      'data: {"thinking":"先按姓名检索"}\n\ndata: {"step":{"name":"retrieve","status":"start","query":"吴振华的简历","kbIds":["kb1"]}}\n\n',
+    );
+
+    expect(parsed.pieces).toEqual([
+      { kind: 'thinking', text: '先按姓名检索' },
+      {
+        kind: 'step',
+        name: 'retrieve',
+        status: 'start',
+        query: '吴振华的简历',
+        kbIds: ['kb1'],
+      },
+    ]);
+  });
+
+  it('reads usage and keeps a tool result on the step', () => {
+    const parsed = readSse(
+      'data: {"usage":{"elapsedMs":1300,"totalTokens":128,"firstTokenMs":400}}\n\ndata: {"step":{"name":"retrieve","status":"end","result":"没有检索到资料"}}\n\n',
+    );
+
+    expect(parsed.pieces).toEqual([
+      { kind: 'usage', elapsedMs: 1300, totalTokens: 128, firstTokenMs: 400 },
+      { kind: 'step', name: 'retrieve', status: 'end', result: '没有检索到资料' },
+    ]);
+  });
+
   it('reads a retrieve step without treating it as answer text', () => {
     const parsed = readSse(
       'data: {"step":{"name":"retrieve","status":"start","query":"年假怎么算"}}\n\n',

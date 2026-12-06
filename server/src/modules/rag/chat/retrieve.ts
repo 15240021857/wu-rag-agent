@@ -9,7 +9,9 @@ export interface IncomingCitation {
 export type SsePiece =
   | { kind: 'text'; text: string }
   | { kind: 'citations'; citations: IncomingCitation[] }
-  | { kind: 'step'; name: string; status: 'start' | 'end'; query?: string }
+  | { kind: 'step'; name: string; status: 'start' | 'end'; query?: string; result?: string; kbIds?: string[] }
+  | { kind: 'thinking'; text: string }
+  | { kind: 'usage'; elapsedMs?: number; totalTokens?: number; firstTokenMs?: number }
   | { kind: 'error'; message: string }
   | { kind: 'done' };
 
@@ -42,6 +44,11 @@ function readBlock(block: string): SsePiece | undefined {
   if (typeof parsed.error === 'string') {
     return { kind: 'error', message: parsed.error };
   }
+  const usage = readUsage(parsed.usage);
+  if (usage) return usage;
+  if (typeof parsed.thinking === 'string' && parsed.thinking) {
+    return { kind: 'thinking', text: parsed.thinking };
+  }
   const step = readStep(parsed.step);
   if (step) return step;
   const citations = readCitations(parsed.citations);
@@ -59,12 +66,46 @@ function readStep(
   if (typeof value.name !== 'string' || !value.name) return undefined;
   if (value.status !== 'start' && value.status !== 'end') return undefined;
   const query = typeof value.query === 'string' ? value.query : undefined;
+  const result = typeof value.result === 'string' ? value.result : undefined;
+  const kbIds = Array.isArray(value.kbIds)
+    ? value.kbIds.filter((item): item is string => typeof item === 'string' && item.length > 0)
+    : [];
   return {
     kind: 'step',
     name: value.name,
     status: value.status,
     ...(query ? { query } : {}),
+    ...(result ? { result } : {}),
+    ...(kbIds.length ? { kbIds } : {}),
   };
+}
+
+/** 这一轮的耗时和 Token。没有有效数字时不当成事件。 */
+function readUsage(
+  value: unknown,
+): Extract<SsePiece, { kind: 'usage' }> | undefined {
+  if (!isRecord(value)) return undefined;
+  const elapsedMs = readCount(value.elapsedMs);
+  const totalTokens = readCount(value.totalTokens);
+  const firstTokenMs = readCount(value.firstTokenMs);
+  if (
+    elapsedMs === undefined &&
+    totalTokens === undefined &&
+    firstTokenMs === undefined
+  ) {
+    return undefined;
+  }
+  return {
+    kind: 'usage',
+    ...(elapsedMs === undefined ? {} : { elapsedMs }),
+    ...(totalTokens === undefined ? {} : { totalTokens }),
+    ...(firstTokenMs === undefined ? {} : { firstTokenMs }),
+  };
+}
+
+function readCount(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return undefined;
+  return Math.round(value);
 }
 
 function readCitations(value: unknown): IncomingCitation[] | undefined {

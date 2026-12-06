@@ -7,6 +7,7 @@ import {
   Query,
   HttpStatus,
   Param,
+  Patch,
   Post,
   Res,
 } from '@nestjs/common';
@@ -31,6 +32,7 @@ import {
   ChatMessageView,
   ChatOptionsView,
   ChatPayloadDto,
+  MessageFeedbackDto,
   MessageTraceView,
   CitationView,
   ConversationDetailView,
@@ -80,6 +82,18 @@ export class ChatController {
   @ApiOkData(ConversationDetailView)
   findOne(@CurrentUser() user: AuthUser, @Param('id') id: string) {
     return this.chatService.findOne(user, id);
+  }
+
+  @Patch('messages/:id/feedback')
+  @RequirePermissions('rag:chat:query')
+  @ApiOperation({ summary: '评价一条助手回答', operationId: 'sendMessageFeedback' })
+  @ApiOkData(ChatMessageView)
+  feedback(
+    @CurrentUser() user: AuthUser,
+    @Param('id') id: string,
+    @Body() dto: MessageFeedbackDto,
+  ) {
+    return this.chatService.feedback(user, id, dto);
   }
 
   @Delete('conversations/:id')

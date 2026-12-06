@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { fetchConversation, fetchConversations, sendChat } from '@/api/rag'
 import type { ChatMessage, ConversationSummary } from '@/types/rag'
+import MarkdownBody from '@/components/rag/MarkdownBody.vue'
 import { message } from 'ant-design-vue'
 import { ref, watch } from 'vue'
 
@@ -122,7 +123,9 @@ async function onSend() {
       <p v-if="!messages.length" class="quiet">用当前草稿提问。发布前的修改在这里就能看到。</p>
       <div v-for="(item, index) in messages" :key="index" class="line" :class="item.role">
         <span>{{ item.role === 'user' ? '我' : '助手' }}</span>
-        <p>{{ item.searching ? '思考中…' : item.content }}</p>
+        <p v-if="item.role === 'user'">{{ item.content }}</p>
+        <p v-else-if="!item.content">{{ item.searching ? '思考中…' : '' }}</p>
+        <MarkdownBody v-else class="debug-answer" :content="item.content" :cite-count="0" />
       </div>
     </div>
     <a-textarea v-model:value="draft" :rows="3" placeholder="输入问题后发送。调试不会进入员工历史。" />
@@ -178,6 +181,10 @@ header {
     margin: 4px 0 0;
     white-space: pre-wrap;
   }
+}
+
+.debug-answer {
+  margin-top: 4px;
 }
 
 .line.user {

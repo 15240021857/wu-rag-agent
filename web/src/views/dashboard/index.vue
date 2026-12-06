@@ -1,7 +1,9 @@
 <script setup lang="ts">
+import { fetchAffairSummary } from '@/api/affair'
 import { fetchWorkbench } from '@/api/rag'
 import ChatWorkspace from '@/views/rag/chat/index.vue'
 import { useUserStore } from '@/stores/user'
+import type { AffairSummary } from '@/types/affair'
 import type { WorkbenchOverview, WorkbenchRank } from '@/types/rag'
 import { CommentOutlined } from '@ant-design/icons-vue'
 import { computed, onMounted, ref } from 'vue'
@@ -12,6 +14,7 @@ const userStore = useUserStore()
 const loading = ref(false)
 const trend = ref<'count' | 'token'>('count')
 const overview = ref<WorkbenchOverview | null>(null)
+const affairs = ref<AffairSummary>({ pendingForMe: 0, mine: 0, minePending: 0 })
 const floatOpen = ref(false)
 const floatLeft = ref(248)
 const floatTop = ref(96)
@@ -35,6 +38,10 @@ const cards = computed(() => {
   ]
 })
 
+const mineNote = computed(() =>
+  affairs.value.minePending ? `${affairs.value.minePending} 条审批中` : '暂无审批中',
+)
+
 const series = computed(() =>
   trend.value === 'token' ? overview.value?.tokenCounts ?? [] : overview.value?.questionCounts ?? [],
 )
@@ -43,7 +50,12 @@ const chart = computed(() => buildChart(series.value, overview.value?.days ?? []
 async function load() {
   loading.value = true
   try {
-    overview.value = await fetchWorkbench()
+    const [board, summary] = await Promise.all([
+      fetchWorkbench(),
+      fetchAffairSummary().catch(() => null),
+    ])
+    overview.value = board
+    if (summary) affairs.value = summary
   } finally {
     loading.value = false
   }
@@ -120,6 +132,16 @@ onMounted(() => {
         <h2>欢迎回来，{{ userStore.user?.employeeName || userStore.user?.nickname }}</h2>
         <p>{{ userStore.user?.companyName }} · {{ userStore.user?.deptName }}</p>
       </header>
+      <div class="kpis">
+        <router-link class="kpi link" to="/affairs/approve">
+          <span class="kpi-copy"><span>待我审批</span><em>请假与用印</em></span>
+          <b>{{ affairs.pendingForMe }}</b>
+        </router-link>
+        <router-link class="kpi link" to="/affairs/mine">
+          <span class="kpi-copy"><span>我的申请</span><em>{{ mineNote }}</em></span>
+          <b>{{ affairs.mine }}</b>
+        </router-link>
+      </div>
       <div class="kpis">
         <article v-for="[label, value, note] in cards" :key="label" class="kpi">
           <span>{{ label }}</span>
@@ -246,6 +268,31 @@ onMounted(() => {
   }
 }
 
+.kpi.link {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 92px;
+  color: inherit;
+  text-decoration: none;
+
+  b {
+    margin: 0;
+    font-size: 30px;
+  }
+
+  &:hover {
+    box-shadow: 0 4px 14px rgba(36, 48, 86, 0.08);
+  }
+}
+
+.kpi-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
 .boards {
   display: grid;
   grid-template-columns: minmax(0, 1.4fr) minmax(280px, 0.8fr);
@@ -264,8 +311,8 @@ onMounted(() => {
 
   h4 {
     margin: 14px 0 8px;
-    color: #5c657a;
-    font-size: 13px;
+    color: #333;
+    font-size: 16px;
     font-weight: 600;
   }
 }
